@@ -42,6 +42,7 @@ type PendingTx = {
   merchant: string | null;
   bank: string;
   paymentMethod: string;
+  last4?: string | null;
 };
 
 // Best-effort recognition that a debit is actually settling an existing
@@ -78,6 +79,11 @@ export async function findEntryMatches(userId: string, transactions: PendingTx[]
     return { year, month };
   });
 
+  // The card ledger is the expensive part (every card charge), and only a
+  // non-card payment can be a card bill payment, so skip it otherwise and
+  // run it alongside the month query when needed.
+  const needCards = transactions.some(t => t.paymentMethod !== "CREDIT_CARD");
+  const cardsP = needCards ? getCardsOverview(userId) : Promise.resolve([]);
   const months = await db.month.findMany({
     where: { userId, OR: monthPairs.map(p => ({ year: p.year, month: p.month })) },
     include: {
@@ -90,7 +96,7 @@ export async function findEntryMatches(userId: string, transactions: PendingTx[]
 
   // Cards with a bill currently owed — statement balance (net of any
   // partial payment already recorded) plus any past-due amount.
-  const cards = (await getCardsOverview(userId))
+  const cards = (await cardsP)
     .filter(c => c.isActive && (c.status.statementBalance > 0 || c.status.pastDue > 0));
 
   const usedEntryIds = new Set<string>();
@@ -106,7 +112,11 @@ export async function findEntryMatches(userId: string, transactions: PendingTx[]
     if (t.paymentMethod !== "CREDIT_CARD") {
       let best: { card: typeof cards[number]; score: number } | null = null;
       let tied = false;
-      for (const card of cards) {
+      // The card's own last 4 digits in the email beat any name guess
+      // (two ICICI cards otherwise tie or pick the wrong one).
+      const byLast4 = t.last4 ? cards.find(c => c.last4 === t.last4 && !usedCardIds.has(c.cardId)) : undefined;
+      if (byLast4) best = { card: byLast4, score: 1 };
+      for (const card of byLast4 ? [] : cards) {
         if (usedCardIds.has(card.cardId)) continue;
         const cardText = `${card.name} ${card.bank ?? ""} ${card.network ?? ""}`;
         const score = nameSimilarity(searchText, cardText);

@@ -42,11 +42,18 @@ export function useImportsBadge(initial: SyncBadge = { count: 0, needsReauth: fa
       if (document.visibilityState === "visible") { poll(); refresh(); }
     };
     const onSwMessage = (e: MessageEvent) => { if (e.data?.type === "gmail-sync-updated") poll(); };
+    // The Sync page moves the count the instant a row is reviewed.
+    const onDelta = (e: Event) => {
+      const delta = (e as CustomEvent<number>).detail;
+      setBadge(b => ({ ...b, count: Math.max(0, b.count + delta) }));
+    };
+    window.addEventListener("sync-badge-delta", onDelta);
     document.addEventListener("visibilitychange", onVisibilityChange);
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
     return () => {
       clearInterval(interval);
       clearTimeout(followUp);
+      window.removeEventListener("sync-badge-delta", onDelta);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       navigator.serviceWorker?.removeEventListener("message", onSwMessage);
     };

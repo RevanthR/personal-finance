@@ -5,8 +5,32 @@ import { db } from "@/lib/db";
 import { Role } from "@/generated/prisma/client";
 import { addDays } from "@/lib/plans";
 
+// How long the role, active flag and plan dates in the session cookie are
+// trusted before being re-read from the database.
+const CLAIMS_TTL_MS = 5 * 60 * 1000;
+
+type Claims = { role: Role; isActive: boolean; planExpiry: string | null; trialEndsAt: string | null };
+
+async function loadClaims(userId: string): Promise<Claims | null> {
+  const u = await db.user.findUnique({
+    where: { id: userId },
+    select: { role: true, isActive: true, planExpiry: true, trialEndsAt: true },
+  });
+  if (!u) return null;
+  return {
+    role: u.role,
+    isActive: u.isActive,
+    planExpiry: u.planExpiry ? u.planExpiry.toISOString() : null,
+    trialEndsAt: u.trialEndsAt ? u.trialEndsAt.toISOString() : null,
+  };
+}
+
 export const { handlers, auth, signIn } = NextAuth({
   adapter: PrismaAdapter(db),
+  // Sessions live in a signed, encrypted cookie instead of a database row,
+  // so checking who is signed in costs no database call on every page and
+  // API request. The adapter still stores users and linked accounts.
+  session: { strategy: "jwt", maxAge: 60 * 24 * 60 * 60 },
   providers: [
     Google({
       clientId: process.env.AUTH_GOOGLE_ID!,
@@ -30,14 +54,22 @@ export const { handlers, auth, signIn } = NextAuth({
       if ((user as unknown as { isActive?: boolean }).isActive === false) return false;
       return true;
     },
-    async session({ session, user }) {
-      if (session.user) {
-        session.user.id = user.id;
-        session.user.role = (user as unknown as { role: Role }).role;
-        session.user.isActive = (user as unknown as { isActive: boolean }).isActive;
-        const dbUser = user as unknown as { planExpiry: Date | null; trialEndsAt: Date | null };
-        session.user.planExpiry = dbUser.planExpiry ? dbUser.planExpiry.toISOString() : null;
-        session.user.trialEndsAt = dbUser.trialEndsAt ? dbUser.trialEndsAt.toISOString() : null;
+    async jwt({ token, user }) {
+      if (user?.id) token.sub = user.id;
+      const stale = !token.claimsAt || Date.now() - (token.claimsAt as number) > CLAIMS_TTL_MS;
+      if (token.sub && (user || stale)) {
+        const claims = await loadClaims(token.sub);
+        if (claims) Object.assign(token, claims, { claimsAt: Date.now() });
+      }
+      return token;
+    },
+    async session({ session, token }) {
+      if (session.user && token.sub) {
+        session.user.id = token.sub;
+        session.user.role = token.role as Role;
+        session.user.isActive = token.isActive as boolean;
+        session.user.planExpiry = (token.planExpiry as string | null) ?? null;
+        session.user.trialEndsAt = (token.trialEndsAt as string | null) ?? null;
       }
       return session;
     },

@@ -149,15 +149,41 @@ export function ImportsClient({ gmail }: ImportsClientProps) {
     return () => navigator.serviceWorker?.removeEventListener("message", onSwMessage);
   }, [router]);
 
+  // Optimistic review: a row disappears the moment it is acted on and the
+  // request runs in the background. No full page refresh per tap (that
+  // re-ran duplicate and bill matching for every pending item). On failure
+  // the row comes back with an error.
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const submit: Submit = (id, body, done) => {
+    setHidden(h => new Set(h).add(id));
+    bumpSyncBadge(-1);
+    fetch(`/api/gmail/parsed/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then(async res => {
+        if (res.ok) { if (done) toast.success(done); return; }
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.error ?? "Something went wrong");
+      })
+      .catch((err: Error) => {
+        setHidden(h => { const n = new Set(h); n.delete(id); return n; });
+        bumpSyncBadge(1);
+        toast.error(err.message);
+      });
+  };
+
   const grouped = useMemo(() => {
     const byDay = new Map<string, ParsedTransactionItem[]>();
     for (const item of gmail.pending) {
+      if (hidden.has(item.id)) continue;
       const day = item.date.slice(0, 10);
       if (!byDay.has(day)) byDay.set(day, []);
       byDay.get(day)!.push(item);
     }
     return [...byDay.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-  }, [gmail.pending]);
+  }, [gmail.pending, hidden]);
 
   async function handleSync() {
     setSyncing(true);
@@ -334,7 +360,7 @@ export function ImportsClient({ gmail }: ImportsClientProps) {
                 ccCards={gmail.ccCards}
                 customCategories={gmail.customCategories}
                 subCategorySuggestions={gmail.subCategorySuggestions}
-                onDone={() => router.refresh()}
+                submit={submit}
               />
             ))}
           </div>
@@ -344,51 +370,33 @@ export function ImportsClient({ gmail }: ImportsClientProps) {
   );
 }
 
-function TransactionRow({ item, ccCards, customCategories, subCategorySuggestions, onDone }: {
+type Submit = (id: string, body: Record<string, unknown>, done?: string) => void;
+
+// Lets the nav badge move with an optimistic review instead of waiting
+// for its next poll (see useImportsBadge).
+function bumpSyncBadge(delta: number) {
+  window.dispatchEvent(new CustomEvent("sync-badge-delta", { detail: delta }));
+}
+
+function TransactionRow({ item, ccCards, customCategories, subCategorySuggestions, submit }: {
   item: ParsedTransactionItem;
   ccCards: CCCard[];
   customCategories: CustomCat[];
   subCategorySuggestions: SubCategorySuggestion[];
-  onDone: () => void;
+  submit: Submit;
 }) {
   const [addAnyway, setAddAnyway] = useState(false);
-  const [dismissing, setDismissing] = useState(false);
-  const [settling, setSettling] = useState(false);
+  const dismissing = false;
+  const settling = false;
   const hasSuggestion = !!item.possibleMatch || !!item.matchedEntry;
 
-  async function handleDismiss() {
-    setDismissing(true);
-    try {
-      await reject(item.id);
-      toast.success("Dismissed");
-      onDone();
-    } catch {
-      toast.error("Failed to dismiss");
-      setDismissing(false);
-    }
+  function handleDismiss() {
+    submit(item.id, { action: "reject" });
   }
 
-  async function handleSettle() {
+  function handleSettle() {
     if (!item.matchedEntry) return;
-    setSettling(true);
-    try {
-      const res = await fetch(`/api/gmail/parsed/${item.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "settle", entryId: item.matchedEntry.entryId ?? undefined, cardId: item.matchedEntry.cardId ?? undefined, amount: item.amount }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        toast.error(data.error ?? "Failed to mark as paid");
-        setSettling(false);
-        return;
-      }
-      toast.success("Marked as paid");
-      onDone();
-    } catch {
-      toast.error("Failed to mark as paid");
-      setSettling(false);
-    }
+    submit(item.id, { action: "settle", entryId: item.matchedEntry.entryId ?? undefined, cardId: item.matchedEntry.cardId ?? undefined, amount: item.amount }, "Marked as paid");
   }
 
   if (item.possibleMatch && !addAnyway) {
@@ -460,24 +468,15 @@ function TransactionRow({ item, ccCards, customCategories, subCategorySuggestion
     );
   }
 
-  return <AddForm item={item} ccCards={ccCards} customCategories={customCategories} subCategorySuggestions={subCategorySuggestions} onDone={onDone} showBack={hasSuggestion && addAnyway} onBack={() => setAddAnyway(false)} />;
+  return <AddForm item={item} ccCards={ccCards} customCategories={customCategories} subCategorySuggestions={subCategorySuggestions} submit={submit} showBack={hasSuggestion && addAnyway} onBack={() => setAddAnyway(false)} />;
 }
 
-async function reject(id: string) {
-  const res = await fetch(`/api/gmail/parsed/${id}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "reject" }),
-  });
-  if (!res.ok) throw new Error("Failed to dismiss");
-}
-
-function AddForm({ item, ccCards, customCategories, subCategorySuggestions, onDone, showBack, onBack }: {
+function AddForm({ item, ccCards, customCategories, subCategorySuggestions, submit, showBack, onBack }: {
   item: ParsedTransactionItem;
   ccCards: CCCard[];
   customCategories: CustomCat[];
   subCategorySuggestions: SubCategorySuggestion[];
-  onDone: () => void;
+  submit: Submit;
   showBack: boolean;
   onBack: () => void;
 }) {
@@ -514,7 +513,6 @@ function AddForm({ item, ccCards, customCategories, subCategorySuggestions, onDo
     subCategorySuggestions,
   });
   const [amount, setAmount] = useState(String(item.amount));
-  const [pendingAction, setPendingAction] = useState<"approve" | "reject" | null>(null);
   const router = useRouter();
   // A card spend whose last 4 digits match none of the user's cards: offer
   // to add it in one tap (bank and last4 pre-filled). Creating it re-points
@@ -536,38 +534,21 @@ function AddForm({ item, ccCards, customCategories, subCategorySuggestions, onDo
       setAddingCard(false);
     }
   }
-  const loading = pendingAction !== null;
+  const pendingAction = null as "approve" | "reject" | null;
+  const loading = false;
 
-  async function act(action: "approve" | "reject") {
-    setPendingAction(action);
-    try {
-      const body: Record<string, unknown> = { action };
-      if (action === "approve") {
-        body.amount = parseFloat(amount);
-        if (isCC) body.ccTemplateId = ccTemplateId;
-        if (!isIncome) {
-          body.category = picker.category || undefined;
-          if (picker.customCategoryName.trim()) body.customCategory = picker.customCategoryName.trim();
-          if (picker.subLabel.trim()) body.subCategory = picker.subLabel.trim();
-        }
+  function act(action: "approve" | "reject") {
+    const body: Record<string, unknown> = { action };
+    if (action === "approve") {
+      body.amount = parseFloat(amount);
+      if (isCC) body.ccTemplateId = ccTemplateId;
+      if (!isIncome) {
+        body.category = picker.category || undefined;
+        if (picker.customCategoryName.trim()) body.customCategory = picker.customCategoryName.trim();
+        if (picker.subLabel.trim()) body.subCategory = picker.subLabel.trim();
       }
-      const res = await fetch(`/api/gmail/parsed/${item.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        toast.error(data.error ?? "Something went wrong");
-      } else {
-        toast.success(action === "approve" ? "Added" : "Dismissed");
-        onDone();
-      }
-    } catch {
-      toast.error("Something went wrong");
-    } finally {
-      setPendingAction(null);
     }
+    submit(item.id, body);
   }
 
   return (

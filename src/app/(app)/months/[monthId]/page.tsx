@@ -1,4 +1,4 @@
-import { auth } from "@/lib/auth";
+import { getSession } from "@/lib/get-session";
 import { db } from "@/lib/db";
 import { redirect, notFound } from "next/navigation";
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
@@ -11,7 +11,7 @@ export default async function MonthDetailPage({
 }: {
   params: Promise<{ monthId: string }>;
 }) {
-  const session = await auth();
+  const session = await getSession();
   if (!session?.user?.id) redirect("/login");
 
   const { monthId } = await params;

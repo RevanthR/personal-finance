@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
-import { isAccessAllowed } from "@/lib/plans";
+import { hasPlanAccess } from "@/lib/access";
 
 export type ApiUser =
   | { ok: true; id: string; isAdmin: boolean }
@@ -19,7 +19,7 @@ export async function requireApiUser(opts?: { allowExpired?: boolean }): Promise
     return { ok: false, response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) };
   }
   const isAdmin = u.role === "ADMIN";
-  if (!opts?.allowExpired && !isAdmin && !isAccessAllowed({ trialEndsAt: u.trialEndsAt, planExpiry: u.planExpiry })) {
+  if (!opts?.allowExpired && !(await hasPlanAccess(u))) {
     return { ok: false, response: NextResponse.json({ error: "Your plan has expired" }, { status: 402 }) };
   }
   return { ok: true, id: u.id, isAdmin };

@@ -9,9 +9,11 @@ import { WelcomeModal } from "@/components/coach/welcome-modal";
 import { PwaInstallBanner } from "@/components/shared/pwa-install-banner";
 import { PullToRefresh } from "@/components/shared/pull-to-refresh";
 import { TrialBanner } from "@/components/shared/trial-banner";
-import { isAccessAllowed, isTrialActive } from "@/lib/plans";
+import { isTrialActive } from "@/lib/plans";
+import { hasPlanAccess } from "@/lib/access";
 import { getSyncBadge } from "@/lib/sync-badge";
 import { Suspense } from "react";
+import { FreshAfterMutation } from "@/components/shared/fresh-after-mutation";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const session = await getSession();
@@ -27,7 +29,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   // lives — keeping that external Razorpay lookup off this global gate
   // means it never runs on every page load, only on the one low-traffic
   // page a blocked user actually lands on.
-  if (!isAdmin && !isAccessAllowed({ trialEndsAt: user.trialEndsAt, planExpiry: user.planExpiry })) {
+  if (!(await hasPlanAccess(user))) {
     redirect("/pricing");
   }
 
@@ -40,6 +42,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <WelcomeModal />
       <PwaInstallBanner />
       <PullToRefresh />
+      <FreshAfterMutation />
       <div className="flex flex-col h-screen overflow-hidden bg-background">
         {showTrialBanner && <TrialBanner trialEndsAt={user.trialEndsAt!} />}
         <div className="flex flex-1 min-h-0 overflow-hidden">

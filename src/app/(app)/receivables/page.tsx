@@ -1,10 +1,10 @@
-import { auth } from "@/lib/auth";
+import { getSession } from "@/lib/get-session";
 import { db } from "@/lib/db";
 import { redirect } from "next/navigation";
 import { ReceivablesClient } from "@/components/receivables/receivables-client";
 
 export default async function ReceivablesPage() {
-  const session = await auth();
+  const session = await getSession();
   if (!session?.user?.id) redirect("/login");
   const userId = session.user.id;
 

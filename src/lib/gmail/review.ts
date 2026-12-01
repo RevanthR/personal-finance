@@ -22,7 +22,18 @@ export type ReviewResult = { status: number; json: Record<string, unknown> };
 // reject one pending review-queue row. Shared by PATCH
 // /api/gmail/parsed/[id] and bulk review scripts, so both apply the same
 // rules.
-export async function reviewParsedTransaction(userId: string, id: string, body: ReviewAction): Promise<ReviewResult> {
+export async function reviewParsedTransaction(
+  userId: string,
+  id: string,
+  body: ReviewAction,
+  // The API route passes next/server's after(), so the push notification
+  // and merchant memory run once the response is sent. Scripts omit it.
+  defer?: (fn: () => Promise<unknown>) => void,
+): Promise<ReviewResult> {
+  const later = (fn: () => Promise<unknown>): Promise<unknown> => {
+    if (defer) { defer(fn); return Promise.resolve(); }
+    return fn();
+  };
   const existing = await db.parsedTransaction.findFirst({
     where: { id, userId, status: "PENDING" },
   });
@@ -30,7 +41,7 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
 
   if (body.action === "reject") {
     const item = await db.parsedTransaction.update({ where: { id }, data: { status: "REJECTED" } });
-    await notifyReviewProgress(userId);
+    await later(() => notifyReviewProgress(userId));
     return { status: 200, json: { item } };
   }
 
@@ -45,8 +56,8 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
       if (!result.ok) return { status: 400, json: { error: result.error } };
       await db.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
 
-      await notifyReviewProgress(userId);
-      await closePushForUser(userId, PAYMENT_REMINDER_PUSH_TAG, "/dashboard").catch(() => {});
+      await later(() => notifyReviewProgress(userId));
+      await later(() => closePushForUser(userId, PAYMENT_REMINDER_PUSH_TAG, "/dashboard").catch(() => {}));
       return { status: 200, json: { item: null, updatedEntry: null } };
     }
 
@@ -90,12 +101,12 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
       return updatedEntry;
     });
 
-    await notifyReviewProgress(userId);
+    await later(() => notifyReviewProgress(userId));
     // Same reasoning as the manual pay dialog, settling a bill via a
     // matched Gmail transaction is still "you paid something", so the
     // payment-due reminder banner is just as stale on every device.
     if (updatedEntry.isPaid && !entry.isPaid) {
-      await closePushForUser(userId, PAYMENT_REMINDER_PUSH_TAG, "/dashboard").catch(() => {});
+      await later(() => closePushForUser(userId, PAYMENT_REMINDER_PUSH_TAG, "/dashboard").catch(() => {}));
     }
     return { status: 200, json: { item: null, updatedEntry } };
   }
@@ -184,7 +195,7 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
         await tx.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
         return item;
       });
-      await notifyReviewProgress(userId);
+      await later(() => notifyReviewProgress(userId));
       return { status: 200, json: { item, updatedEntry: null } };
     }
 
@@ -213,8 +224,8 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
       await tx.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
       return item;
     });
-    await rememberMerchantCategory(userId, finalName, { category: resolvedCategory, customCategoryId: customCat?.id ?? null, subCategory });
-    await notifyReviewProgress(userId);
+    await later(() => rememberMerchantCategory(userId, finalName, { category: resolvedCategory, customCategoryId: customCat?.id ?? null, subCategory }));
+    await later(() => notifyReviewProgress(userId));
 
     return { status: 200, json: { item, updatedEntry: null } };
   }
@@ -236,7 +247,7 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
       await tx.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
       return item;
     });
-    await notifyReviewProgress(userId);
+    await later(() => notifyReviewProgress(userId));
     return { status: 200, json: { item, updatedEntry: null } };
   }
 
@@ -264,8 +275,8 @@ export async function reviewParsedTransaction(userId: string, id: string, body: 
     await tx.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
     return item;
   });
-  await rememberMerchantCategory(userId, finalName, { category: resolvedCategory, customCategoryId: customCat?.id ?? null, subCategory });
-  await notifyReviewProgress(userId);
+  await later(() => rememberMerchantCategory(userId, finalName, { category: resolvedCategory, customCategoryId: customCat?.id ?? null, subCategory }));
+  await later(() => notifyReviewProgress(userId));
 
   return { status: 200, json: { item, updatedEntry: null } };
 }

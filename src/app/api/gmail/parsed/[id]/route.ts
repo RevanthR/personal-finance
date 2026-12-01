@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { requireApiUser } from "@/lib/api-auth";
 import { validate, ParsedTransactionPatchSchema } from "@/lib/validation";
 import { reviewParsedTransaction } from "@/lib/gmail/review";
@@ -14,6 +14,6 @@ export async function PATCH(
   const { id } = await params;
   const parsed = validate(ParsedTransactionPatchSchema, await req.json());
   if (!parsed.ok) return parsed.response;
-  const result = await reviewParsedTransaction(user.id, id, parsed.data);
+  const result = await reviewParsedTransaction(user.id, id, parsed.data, fn => after(fn));
   return NextResponse.json(result.json, { status: result.status });
 }

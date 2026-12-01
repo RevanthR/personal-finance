@@ -1,4 +1,4 @@
-import { auth } from "@/lib/auth";
+import { getSession } from "@/lib/get-session";
 import { db } from "@/lib/db";
 import { redirect } from "next/navigation";
 import { ImportsClient } from "@/components/imports/imports-client";
@@ -7,7 +7,7 @@ import { findEntryMatches } from "@/lib/gmail/entry-match";
 import { recallMerchantCategories, normalizeMerchantKey } from "@/lib/merchant-memory";
 
 export default async function ImportsPage() {
-  const session = await auth();
+  const session = await getSession();
   if (!session?.user?.id) redirect("/login");
   const userId = session.user.id;
 
@@ -36,23 +36,20 @@ export default async function ImportsPage() {
     }),
   ]);
 
-  const matches = await findExistingMatches(
-    userId,
-    pending.map(p => ({ id: p.id, date: p.date, amount: p.amount, merchant: p.merchant })),
-  );
+  // Independent lookups, run together.
+  const [matches, entryMatches, merchantMemory] = await Promise.all([
+    findExistingMatches(userId, pending.map(p => ({ id: p.id, date: p.date, amount: p.amount, merchant: p.merchant }))),
+    findEntryMatches(userId, pending.map(p => ({ id: p.id, date: p.date, amount: p.amount, merchant: p.merchant, bank: p.bank, paymentMethod: p.paymentMethod, last4: p.last4 }))),
+    recallMerchantCategories(userId, pending.map(p => p.merchant ?? p.bank)),
+  ]);
   const dupes = findParsedTransactionDuplicates(
     pending.map(p => ({ id: p.id, date: p.date, amount: p.amount, last4: p.last4, merchant: p.merchant, bank: p.bank, createdAt: p.createdAt })),
-  );
-  const entryMatches = await findEntryMatches(
-    userId,
-    pending.map(p => ({ id: p.id, date: p.date, amount: p.amount, merchant: p.merchant, bank: p.bank, paymentMethod: p.paymentMethod })),
   );
 
   // Learned category per merchant, from past corrections in this same
   // review flow (see src/lib/merchant-memory.ts) — resolved to a name here
   // since the client picker matches custom categories by name, not id.
   const customCategoryNameById = new Map(customCategories.map(c => [c.id, c.name]));
-  const merchantMemory = await recallMerchantCategories(userId, pending.map(p => p.merchant ?? p.bank));
 
   const gmail = {
     connected: !!gmailConnection,

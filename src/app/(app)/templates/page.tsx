@@ -1,11 +1,11 @@
-import { auth } from "@/lib/auth";
+import { getSession } from "@/lib/get-session";
 import { db } from "@/lib/db";
 import { getCurrentMonthYear } from "@/lib/utils";
 import { redirect } from "next/navigation";
 import { TemplatesClient } from "@/components/templates-client";
 
 export default async function TemplatesPage() {
-  const session = await auth();
+  const session = await getSession();
   if (!session?.user?.id) redirect("/login");
 
   const { month: curMonth, year: curYear } = getCurrentMonthYear();
