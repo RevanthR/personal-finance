@@ -1,14 +1,11 @@
 import { db } from "@/lib/db";
-import { MODEL } from "@/lib/gmail/extract";
 
-// Approximate published per-1M-token USD pricing, keyed by model name so a
-// future model swap (this app calls the "gemini-flash-latest" alias, not a
-// pinned dated version) just needs a new entry here, not a rewrite.
-// Verified against ai.google.dev/gemini-api/docs/pricing as of July 2026 for
-// Gemini 2.5 Flash — re-check if Google repoints the alias to a new model
-// (2.5 Flash itself is slated for deprecation October 16, 2026).
+// Approximate per-1M-token USD pricing, keyed by model name. Re-check
+// ai.google.dev/gemini-api/docs/pricing when MODEL changes; an unknown model
+// just reports a cost of 0.
 const PRICING_USD_PER_MILLION: Record<string, { input: number; output: number }> = {
-  [MODEL]: { input: 0.30, output: 2.50 },
+  "gemini-flash-latest": { input: 0.30, output: 2.50 },
+  "gemini-3.5-flash-lite": { input: 0.10, output: 0.40 },
 };
 
 // thoughtsTokens (Gemini 2.5's internal reasoning tokens, see GeminiCallUsage

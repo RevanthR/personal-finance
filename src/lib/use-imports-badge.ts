@@ -1,46 +1,56 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { SyncBadge } from "@/lib/sync-badge";
 
-// Live count of pending Gmail-import review items, shared by the desktop
-// sidebar's "Sync" tile and the mobile header's Sync button. Sync happens
-// silently in the background via push, so nothing tells the client it
-// landed — this polls a single cheap count endpoint (not router.refresh(),
-// which re-runs the whole server-component tree) on an interval, on tab
-// focus, and on visibility change, so the badge stays live on any page.
-export function useImportsBadge(initial = 0): number {
-  const [count, setCount] = useState(initial);
-  // Re-sync when the server-provided count changes on navigation. Done at
-  // render (the "adjust state when a prop changes" pattern) rather than in
-  // an effect, so it doesn't trigger a cascading render.
+const POLL_MS = 60_000;
+
+// Live Sync badge for the nav (one instance, in Sidebar). Polls a cheap
+// count endpoint, re-polls on focus/visibility and the instant the service
+// worker relays a gmail-sync push. On open and on return to the
+// foreground it also asks the server to sync if the last run is stale
+// (POST /api/gmail/refresh is a no-op when fresh), then re-polls once the
+// background run has had time to land.
+export function useImportsBadge(initial: SyncBadge = { count: 0, needsReauth: false }): SyncBadge {
+  const [badge, setBadge] = useState(initial);
+  // Adopt a new server value on navigation (adjust-state-on-prop-change).
   const [prevInitial, setPrevInitial] = useState(initial);
-  if (initial !== prevInitial) {
+  if (initial.count !== prevInitial.count || initial.needsReauth !== prevInitial.needsReauth) {
     setPrevInitial(initial);
-    setCount(initial);
+    setBadge(initial);
   }
 
   useEffect(() => {
+    let followUp: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
       fetch("/api/gmail/parsed/count")
         .then(r => r.ok ? r.json() : null)
-        .then(d => { if (d) setCount(d.count); })
+        .then((d: SyncBadge | null) => { if (d) setBadge({ count: d.count, needsReauth: d.needsReauth }); })
         .catch(() => {});
     };
-    const interval = setInterval(poll, 20_000);
-    const onVisibilityChange = () => { if (document.visibilityState === "visible") poll(); };
-    // The service worker posts this the instant a gmail-sync push lands, so
-    // the badge updates immediately instead of on the next 20s tick.
+    const refresh = () => {
+      fetch("/api/gmail/refresh", { method: "POST" })
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (d?.started) { clearTimeout(followUp); followUp = setTimeout(poll, 25_000); }
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const interval = setInterval(poll, POLL_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") { poll(); refresh(); }
+    };
     const onSwMessage = (e: MessageEvent) => { if (e.data?.type === "gmail-sync-updated") poll(); };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    window.addEventListener("focus", poll);
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
     return () => {
       clearInterval(interval);
+      clearTimeout(followUp);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      window.removeEventListener("focus", poll);
       navigator.serviceWorker?.removeEventListener("message", onSwMessage);
     };
   }, []);
 
-  return count;
+  return badge;
 }

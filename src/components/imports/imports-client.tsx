@@ -15,7 +15,7 @@ import { useCategoryPicker } from "@/hooks/use-category-picker";
 import { Label } from "@/components/ui/label";
 import { format } from "date-fns";
 
-export type CCCard = { templateId: string; name: string };
+export type CCCard = { templateId: string; name: string; last4: string | null };
 export type CustomCat = { id: string; name: string };
 export type PossibleMatch = { id: string; name: string; amount: number; date: string };
 export type MatchedEntry = { kind: "cc" | "recurring"; entryId: string | null; cardId: string | null; templateId: string; templateName: string; owed: number; alreadyPaid: number };
@@ -85,6 +85,23 @@ function FxEstimateNote({ item }: { item: ParsedTransactionItem }) {
   );
 }
 
+// Google expires this app's Gmail access 7 days after connecting (OAuth
+// app in Testing mode). From day 5, say when, so reconnecting is planned.
+const GMAIL_TOKEN_DAYS = 7;
+function ExpiryNotice({ connectedAt }: { connectedAt: string | null }) {
+  // Computed once per mount; render must stay pure.
+  const [now] = useState(() => Date.now());
+  if (!connectedAt) return null;
+  const expires = new Date(connectedAt).getTime() + GMAIL_TOKEN_DAYS * 86_400_000;
+  if (expires - now > 2 * 86_400_000) return null;
+  return (
+    <div className="flex flex-col sm:flex-row sm:items-center gap-2 justify-between rounded-lg border border-warning-border bg-warning-bg px-3 py-2.5">
+      <p className="text-sm">Gmail access expires {format(new Date(expires), "EEE d MMM, h:mm a")}. Reconnect now to keep syncing.</p>
+      <Button size="sm" variant="outline" asChild><a href="/api/gmail/connect">Reconnect</a></Button>
+    </div>
+  );
+}
+
 type SubCategorySuggestion = { category: string | null; customCategoryId: string | null; subCategory: string | null };
 
 interface ImportsClientProps {
@@ -92,6 +109,9 @@ interface ImportsClientProps {
     connected: boolean;
     connectedEmail: string | null;
     lastSyncAt: string | null;
+    needsReauth: boolean;
+    connectedAt: string | null;
+    quotaHit: boolean;
     syncStatus: "NONE" | "REQUESTED" | "APPROVED";
     ccCards: CCCard[];
     customCategories: CustomCat[];
@@ -199,6 +219,19 @@ export function ImportsClient({ gmail }: ImportsClientProps) {
   return (
     <div className="space-y-6">
       <PageHeader title="Sync" subtitle="Transactions found in your Gmail, ready to review" />
+
+      {gmail.connected && gmail.needsReauth && (
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 justify-between rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5">
+          <p className="text-sm">Gmail access expired, so new transactions aren&apos;t being fetched. Reconnect to resume.</p>
+          <Button size="sm" asChild><a href="/api/gmail/connect">Reconnect Gmail</a></Button>
+        </div>
+      )}
+      {gmail.connected && !gmail.needsReauth && <ExpiryNotice connectedAt={gmail.connectedAt} />}
+      {gmail.connected && !gmail.needsReauth && gmail.quotaHit && (
+        <p className="text-xs text-warning bg-warning-bg border border-warning-border rounded-md px-3 py-2">
+          The AI reader hit its daily limit. Some emails will be read on the next sync.
+        </p>
+      )}
 
       {/* A horizontal bar, not a narrow stacked card — the connection status,
           last-synced note, and actions all sit in one row so the card uses
@@ -370,6 +403,7 @@ function TransactionRow({ item, ccCards, customCategories, subCategorySuggestion
             <p className="text-sm font-semibold shrink-0">₹{item.amount.toLocaleString("en-IN")}</p>
           </div>
           <FxEstimateNote item={item} />
+
           <div className="text-xs text-muted-foreground bg-background rounded-md p-2 border border-border break-words">
             Looks like you already added this: <span className="font-medium text-foreground">{item.possibleMatch.name}</span>, ₹{item.possibleMatch.amount.toLocaleString("en-IN")} on {format(new Date(item.possibleMatch.date), "d MMM")}
           </div>
@@ -481,6 +515,27 @@ function AddForm({ item, ccCards, customCategories, subCategorySuggestions, onDo
   });
   const [amount, setAmount] = useState(String(item.amount));
   const [pendingAction, setPendingAction] = useState<"approve" | "reject" | null>(null);
+  const router = useRouter();
+  // A card spend whose last 4 digits match none of the user's cards: offer
+  // to add it in one tap (bank and last4 pre-filled). Creating it re-points
+  // every pending import from that card (POST /api/credit-cards).
+  const unknownCard = item.paymentMethod === "CREDIT_CARD" && !!item.last4 && !ccCards.some(c => c.last4 === item.last4);
+  const [addingCard, setAddingCard] = useState(false);
+  async function addCard() {
+    setAddingCard(true);
+    try {
+      const res = await fetch("/api/credit-cards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: `${item.bank} ${item.last4}`.slice(0, 60), bank: item.bank, last4: item.last4 }),
+      });
+      if (!res.ok) { toast.error("Couldn't add card"); return; }
+      toast.success("Card added. Set its statement date on Cards.");
+      router.refresh();
+    } finally {
+      setAddingCard(false);
+    }
+  }
   const loading = pendingAction !== null;
 
   async function act(action: "approve" | "reject") {
@@ -534,6 +589,16 @@ function AddForm({ item, ccCards, customCategories, subCategorySuggestions, onDo
         </div>
 
         <FxEstimateNote item={item} />
+
+        {unknownCard && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-accent px-2 py-1.5">
+            <p className="text-xs">New card? {item.bank} •• {item.last4} isn&apos;t one of your cards.</p>
+            <Button size="sm" variant="outline" onClick={addCard} disabled={addingCard}>
+              {addingCard ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <Plus className="w-3.5 h-3.5 mr-1" />}
+              Add card
+            </Button>
+          </div>
+        )}
 
         <div>
           <Label className="text-xs mb-1.5 block">Paid via</Label>

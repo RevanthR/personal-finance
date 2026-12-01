@@ -73,6 +73,16 @@ export async function POST(req: NextRequest) {
     },
   });
 
+  // Pending Gmail imports from this card (the "new card detected" flow on
+  // /imports) now point at it.
+  if (last4) {
+    await db.parsedTransaction.updateMany({
+      where: { userId: me.id, status: "PENDING", last4 },
+      data: { suggestedCcTemplateId: template.id },
+    });
+    revalidatePath("/imports");
+  }
+
   revalidatePath("/receivables");
   revalidatePath("/dashboard");
   return NextResponse.json(card, { status: 201 });

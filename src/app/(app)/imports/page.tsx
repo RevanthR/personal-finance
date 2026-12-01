@@ -16,7 +16,7 @@ export default async function ImportsPage() {
     db.gmailConnection.findUnique({ where: { userId } }),
     db.lineItemTemplate.findMany({
       where: { userId, category: "CREDIT_CARD", isActive: true },
-      select: { id: true, name: true },
+      select: { id: true, name: true, creditCard: { select: { last4: true } } },
       orderBy: { sortOrder: "asc" },
     }),
     db.customCategory.findMany({
@@ -59,7 +59,10 @@ export default async function ImportsPage() {
     syncStatus: user?.gmailSyncStatus ?? "NONE",
     connectedEmail: gmailConnection?.email ?? null,
     lastSyncAt: gmailConnection?.lastSyncAt?.toISOString() ?? null,
-    ccCards: ccTemplates.map(t => ({ templateId: t.id, name: t.name })),
+    needsReauth: gmailConnection?.needsReauth ?? false,
+    connectedAt: gmailConnection?.connectedAt?.toISOString() ?? null,
+    quotaHit: !!(gmailConnection?.lastSyncStats as { quotaHit?: boolean } | null)?.quotaHit,
+    ccCards: ccTemplates.map(t => ({ templateId: t.id, name: t.name, last4: t.creditCard?.last4 ?? null })),
     customCategories,
     subCategorySuggestions,
     pending: pending.map(p => ({

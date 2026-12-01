@@ -16,36 +16,42 @@ interface NavItemProps {
    * item its own hue rather than tinting everything with one accent) —
    * e.g. "bg-blue-100 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400". */
   iconClass?: string;
+  /** "alert" paints the badge red (e.g. Gmail needs reconnecting). */
+  badgeTone?: "default" | "alert";
+  /** Render as a button instead of a link (e.g. the mobile "More" sheet). */
+  onClick?: () => void;
 }
 
 // Single source of truth for a nav link's active/hover/badge treatment.
 // Desktop renders as a vertical tile (icon-in-circle above label, filled
 // background when active) matching Coin's sidebar; mobile stays a compact
 // bottom bar item (icon above label, screen space doesn't allow more).
-export function NavItem({ href, label, icon: Icon, active, variant, badge, iconClass }: NavItemProps) {
+export function NavItem({ href, label, icon: Icon, active, variant, badge, iconClass, badgeTone = "default", onClick }: NavItemProps) {
   const showBadge = typeof badge === "string" ? badge.length > 0 : !!badge && badge > 0;
   const badgeText = typeof badge === "number" && badge > 9 ? "9+" : badge;
+  const badgeColor = badgeTone === "alert" ? "bg-negative text-white" : "bg-primary text-primary-foreground";
 
   if (variant === "mobile") {
-    return (
-      <Link
-        href={href}
-        className={cn(
-          "flex-1 flex flex-col items-center gap-0.5 px-3 py-1.5 rounded-md text-xs transition-all duration-100 active:scale-90",
-          active ? "text-primary" : "text-muted-foreground",
-        )}
-      >
+    const className = cn(
+      "flex-1 flex flex-col items-center gap-0.5 px-3 py-1.5 rounded-md text-xs transition-all duration-100 active:scale-90",
+      active ? "text-primary" : "text-muted-foreground",
+    );
+    const inner = (
+      <>
         <span className="relative">
           <Icon className="w-5 h-5" />
           {showBadge && (
-            <span className="absolute -top-1 -right-1.5 min-w-[14px] h-3.5 px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-semibold flex items-center justify-center">
+            <span className={cn("absolute -top-1 -right-1.5 min-w-[14px] h-3.5 px-1 rounded-full text-[9px] font-semibold flex items-center justify-center", badgeColor)}>
               {badgeText}
             </span>
           )}
         </span>
         <span className={cn("text-xs", active ? "font-semibold" : "font-medium")}>{label}</span>
-      </Link>
+      </>
     );
+    return onClick
+      ? <button type="button" onClick={onClick} className={className}>{inner}</button>
+      : <Link href={href} className={className}>{inner}</Link>;
   }
 
   return (
@@ -61,7 +67,7 @@ export function NavItem({ href, label, icon: Icon, active, variant, badge, iconC
           <Icon className="w-3.5 h-3.5" />
         </span>
         {showBadge && (
-          <span className="absolute -top-1 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-semibold flex items-center justify-center">
+          <span className={cn("absolute -top-1 -right-1.5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-semibold flex items-center justify-center", badgeColor)}>
             {badgeText}
           </span>
         )}

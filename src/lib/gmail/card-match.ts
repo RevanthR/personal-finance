@@ -22,17 +22,22 @@ const SIMILARITY_THRESHOLD = 0.3;
 // leave blank, so name+bank similarity (against the card's actual display
 // name, which the user does fill in) is the primary signal, not the bank
 // field alone.
+// A last4 that matches none of the user's cards returns null on purpose:
+// that is a card the app does not know yet, and the review screen offers to
+// add it rather than filing the charge under the wrong card by bank name.
+// Bank-name similarity is only a fallback for card spends with no last4.
 export function matchCard(
-  extracted: { bank: string | null; last4: string | null },
+  extracted: { bank: string | null; last4: string | null; isCardPayment: boolean },
   cards: MatchableCard[],
 ): string | null {
   if (cards.length === 0) return null;
-  if (cards.length === 1) return cards[0].templateId;
 
   if (extracted.last4) {
     const exact = cards.find(c => c.last4 && c.last4 === extracted.last4);
-    if (exact) return exact.templateId;
+    return exact?.templateId ?? null;
   }
+  if (!extracted.isCardPayment) return null;
+  if (cards.length === 1) return cards[0].templateId;
 
   if (extracted.bank) {
     let best: { templateId: string; score: number } | null = null;
@@ -45,4 +50,11 @@ export function matchCard(
   }
 
   return null;
+}
+
+// Banks print masked numbers in many shapes ("XX0335", "70335", "602").
+// Keep the last four digits, or nothing if there are fewer than four.
+export function normalizeLast4(raw: string | null | undefined): string | null {
+  const digits = (raw ?? "").replace(/\D/g, "");
+  return digits.length >= 4 ? digits.slice(-4) : null;
 }

@@ -15,7 +15,8 @@
     "db:generate": "prisma generate",
     "test": "vitest run",
     "list-users": "npx tsx scripts/list-users.ts",
-    "gen-icons": "node scripts/gen-icons.mjs"
+    "gen-icons": "node scripts/gen-icons.mjs",
+    "gmail-rescan": "npx tsx --env-file=.env scripts/gmail-rescan.ts"
   },
   "dependencies": {
     "@auth/prisma-adapter": "^2.11.2",

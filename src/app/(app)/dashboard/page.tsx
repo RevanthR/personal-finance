@@ -68,24 +68,22 @@ async function DashboardData({
   prevUrl: string; nextUrl: string;
   isFuture: boolean;
 }) {
-  // Account-level (not month-scoped), so fetched once here regardless of
-  // which branch below renders — see gmail-reconnect-banner.tsx.
-  const gmailConn = await db.gmailConnection.findUnique({
+  // Account-level (not month-scoped). Started now, awaited later, so it
+  // runs alongside the month queries instead of before them.
+  const gmailStatusP: Promise<"ok" | "reminder" | "broken"> = db.gmailConnection.findUnique({
     where: { userId },
     select: { needsReauth: true, connectedAt: true },
+  }).then(conn => {
+    if (!conn) return "ok";
+    if (conn.needsReauth) return "broken";
+    const days = (new Date().getTime() - conn.connectedAt.getTime()) / 86_400_000;
+    return days >= 6 ? "reminder" : "ok";
   });
-  const gmailReconnectDays = gmailConn ? (new Date().getTime() - gmailConn.connectedAt.getTime()) / (1000 * 60 * 60 * 24) : 0;
-  const gmailStatus: "ok" | "reminder" | "broken" = !gmailConn
-    ? "ok"
-    : gmailConn.needsReauth
-      ? "broken"
-      : gmailReconnectDays >= 6
-        ? "reminder"
-        : "ok";
 
   // ── Future month → projected view ─────────────────────────────────────────
   if (isFuture) {
-    const [allTemplates, ccBills, futureMonthRecord, pendingReceivables, lastPopulatedMonth] = await Promise.all([
+    const [gmailStatus, allTemplates, ccBills, futureMonthRecord, pendingReceivables, lastPopulatedMonth] = await Promise.all([
+      gmailStatusP,
       getActiveTemplates(userId),
       // CC bill for the projected month, one rule (cardBillForMonth): the
       // statement due that month, confirmed / closed-cycle sum / projection.
@@ -152,6 +150,14 @@ async function DashboardData({
   const { month: nextM, year: nextY } = nextMonthYear(targetMonth, targetYear);
 
   // ── Actual (past or current) month ────────────────────────────────────────
+  // Real-time cash: as of now for the current month, as of the last moment
+  // of the viewed month for a past one (src/lib/cash-balance.ts). It needs
+  // nothing from the queries below, so it starts now and runs in parallel.
+  const cashAsOf = isRealCurrentMonth
+    ? new Date()
+    : new Date(Date.UTC(targetYear, targetMonth, 1) - 1);
+  const cashBalanceP = getCashBalance(userId, cashAsOf);
+
   const [currentMonth, recentMonths, ccTemplates, allTemplates, customCategories, subCategorySuggestions, carriedOverEntries, settledCarryOverEntries] = await Promise.all([
     db.month.findUnique({
       where: { userId_month_year: { userId, month: targetMonth, year: targetYear } },
@@ -276,21 +282,17 @@ async function DashboardData({
   // month's bill figure (due-date attributed, so the same statement can't
   // land in two calendar months depending on which screen).
   // The same call also covers the recent months, for the trend chart.
-  const [cards, ccByMonth] = await Promise.all([
+  const [cards, ccByMonth, cashBalance, gmailStatus] = await Promise.all([
     isRealCurrentMonth ? getCardsOverview(userId) : Promise.resolve([]),
     getCardBillsByMonth(userId, [{ month: targetMonth, year: targetYear }, ...recentMonths.map(m => ({ month: m.month, year: m.year }))]),
+    cashBalanceP,
+    gmailStatusP,
   ]);
   const ccMonth = ccByMonth.get(`${targetYear}-${targetMonth}`) ?? EMPTY_CARD_BILLS;
   const cardBillByMonth: Record<string, number> = Object.fromEntries(
     recentMonths.map(m => [`${m.year}-${m.month}`, ccByMonth.get(`${m.year}-${m.month}`)?.total ?? 0]),
   );
 
-  // Real-time cash: as of now for the current month, as of the last moment
-  // of the viewed month for a past one. See src/lib/cash-balance.ts.
-  const cashAsOf = isRealCurrentMonth
-    ? new Date()
-    : new Date(Date.UTC(targetYear, targetMonth, 1) - 1);
-  const cashBalance = await getCashBalance(userId, cashAsOf);
 
   return (
     <DashboardClient

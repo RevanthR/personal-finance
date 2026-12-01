@@ -1,8 +1,8 @@
 import { db } from "@/lib/db";
 import { getGmailClientForUser, isInvalidGrantError } from "./client";
-import { extractTransaction, extractTransactionsBatch, MODEL, type ExtractedTransaction } from "./extract";
+import { extractTransaction, extractTransactionsBatch, isQuotaError, MODEL, type ExtractedTransaction } from "./extract";
 import { logGeminiCall } from "./gemini-usage";
-import { matchCard } from "./card-match";
+import { matchCard, normalizeLast4 } from "./card-match";
 import { getInrRate } from "./fx-rate";
 import { sendPushToUser, closePushForUser, GMAIL_SYNC_PUSH_TAG } from "@/lib/push";
 import { hasAmountSignal } from "./amount-signal";
@@ -22,8 +22,8 @@ import type { ParsedTransactionPaymentMethod, ParsedTransactionType } from "@/ge
 // The category exclusions are free — Gmail already auto-buckets
 // Promotions/Social mail, so this drops a lot of noise before anything is
 // even fetched, let alone billed.
-const SEARCH_QUERY =
-  'newer_than:7d (subject:(transaction OR spent OR debited OR credited OR alert OR payment OR upi OR statement OR bill OR billed OR "a/c" OR refund OR refunded OR reversal OR reversed OR rrn OR chargeback OR purchase OR purchased OR withdrawal OR withdrawn OR deposit OR deposited OR recharge OR recharged OR neft OR imps OR rtgs OR netbanking OR autopay OR "auto-pay" OR "auto debit" OR txn OR "money received" OR "amount debited" OR "amount credited" OR "card ending") '
+const SEARCH_FILTER =
+  '(subject:(transaction OR spent OR debited OR credited OR alert OR payment OR upi OR statement OR bill OR billed OR "a/c" OR refund OR refunded OR reversal OR reversed OR rrn OR chargeback OR purchase OR purchased OR withdrawal OR withdrawn OR deposit OR deposited OR recharge OR recharged OR neft OR imps OR rtgs OR netbanking OR autopay OR "auto-pay" OR "auto debit" OR txn OR "money received" OR "amount debited" OR "amount credited" OR "card ending") '
   + 'OR from:(alert OR alerts OR notification OR notifications OR bank OR onecard OR cred OR card OR razorpay OR payu OR cashfree OR billdesk OR ccavenue OR instamojo OR juspay OR paytm OR phonepe)) '
   + '-subject:(reward OR rewards OR EMI OR luxury OR deals OR podcast OR insights OR maintenance OR loan OR hiring OR job OR jobs OR "capital gains" OR "wealth insights" OR "under maintenance") '
   // "alert"/"alerts" in from:(...) above substring-matches job-alert senders
@@ -32,6 +32,10 @@ const SEARCH_QUERY =
   // these were crowding real bank mail out of the 25-result cap.
   + '-from:(linkedin OR indeed OR naukri OR glassdoor) '
   + '-category:promotions -category:social';
+
+function searchQuery(lookbackDays = 7): string {
+  return `newer_than:${lookbackDays}d ${SEARCH_FILTER}`;
+}
 
 const PAYMENT_METHOD_MAP: Record<string, ParsedTransactionPaymentMethod> = {
   creditCard: "CREDIT_CARD",
@@ -46,35 +50,37 @@ const TRANSACTION_TYPE_MAP: Record<string, ParsedTransactionType> = {
   refund: "REFUND",
 };
 
-// Sender-reputation gate: a sender with this many *consecutive*
-// non-transaction results is skipped before ever reaching Gemini. One in
-// every PROBE_INTERVAL is still let through as a probe even once blocked,
-// so a sender that starts sending real alerts later doesn't stay locked
-// out forever — a real transaction from them resets the streak to 0.
-const REPUTATION_SKIP_THRESHOLD = 3;
-const REPUTATION_PROBE_INTERVAL = 20;
+// Sender-reputation gate, to save Gemini calls on senders that only ever
+// send noise. It used to block any sender after 3 non-transactions in a
+// row, which silently ate real alerts: banks send promos, OTPs and
+// statements from the same address as their transaction alerts (Axis,
+// HDFC, SBI and OneCard all got blocked this way in Nov 2026). Now a
+// sender is skipped only if it has NEVER produced a transaction, has a
+// long non-transaction streak, and does not look like a bank, card or
+// payment sender. One in every PROBE_INTERVAL is still let through.
+const REPUTATION_SKIP_THRESHOLD = 10;
+const REPUTATION_PROBE_INTERVAL = 10;
 
-// Payment-gateway/aggregator addresses (as opposed to a bank's own
-// dedicated "alerts@" address) send several genuinely different kinds of
-// mail from the SAME address — settlement summaries, downtime notices,
-// purchase confirmations, refund notices — so "N non-transactions in a
-// row" says nothing about whether the NEXT one is a transaction too. A
-// real case: no-reply@razorpay.com racked up 3 non-transaction emails
-// (settlement/downtime noise) and then silently ate a genuine refund
-// notice under the same address. Exempt these from the streak-based gate
-// entirely rather than raising the threshold, which would just delay the
-// same false block.
-const REPUTATION_EXEMPT_SENDER_KEYWORDS = ["razorpay", "payu", "cashfree", "billdesk", "ccavenue", "instamojo", "juspay", "paytm", "phonepe"];
+// Senders that must never be skipped: any bank, card issuer or payment
+// gateway address. These mix real alerts with noise from one address.
+const FINANCIAL_SENDER_KEYWORDS = [
+  "bank", "card", "cred", "onecard", "upi", "pay", "razorpay", "payu", "cashfree", "billdesk", "ccavenue",
+  "instamojo", "juspay", "paytm", "phonepe", "sbi", "hdfc", "icici", "axis", "kotak", "indusind", "yesbank",
+  "yes.bank", "amex", "americanexpress", "citi", "sc.com", "federal", "idfc", "au.bank", "rbl", "hsbc",
+];
 
-function isAggregatorSender(senderEmail: string | null): boolean {
+function isFinancialSender(senderEmail: string | null): boolean {
   if (!senderEmail) return false;
   const s = senderEmail.toLowerCase();
-  return REPUTATION_EXEMPT_SENDER_KEYWORDS.some(k => s.includes(k));
+  return FINANCIAL_SENDER_KEYWORDS.some(k => s.includes(k));
 }
 
-function isReputationBlocked(rep: { notTxnStreak: number; totalSeen: number } | null, senderEmail: string | null): boolean {
-  if (isAggregatorSender(senderEmail)) return false;
-  if (!rep || rep.notTxnStreak < REPUTATION_SKIP_THRESHOLD) return false;
+function isReputationBlocked(
+  rep: { notTxnStreak: number; totalSeen: number; totalTxn: number } | null,
+  senderEmail: string | null,
+): boolean {
+  if (isFinancialSender(senderEmail)) return false;
+  if (!rep || rep.totalTxn > 0 || rep.notTxnStreak < REPUTATION_SKIP_THRESHOLD) return false;
   return rep.totalSeen % REPUTATION_PROBE_INTERVAL !== 0;
 }
 
@@ -210,7 +216,30 @@ export interface SyncOptions {
   // button is watched live (progress bar + list refresh), so a push for a
   // transaction already on screen is just noise.
   suppressPush?: boolean;
+  // Full-scan window in days (default 7) and result cap (default 100).
+  // A one-off catch-up rescan uses a longer window.
+  lookbackDays?: number;
+  maxMessages?: number;
 }
+
+// What the last run did, stored on GmailConnection.lastSyncStats so "why
+// didn't X show up" has an answer without reading Vercel logs.
+export type SyncStats = {
+  at: string;
+  mode: "history" | "search";
+  candidates: number;
+  alreadySeen: number;
+  noText: number;
+  noAmount: number;
+  blocked: number;
+  notTransaction: number;
+  viaTemplate: number;
+  viaGemini: number;
+  parsed: number;
+  failed: number;
+  // Gemini quota ran out mid-run; the rest wait for the next run.
+  quotaHit?: boolean;
+};
 
 const SYNC_LOCK_MS = 4 * 60 * 1000;
 
@@ -270,6 +299,7 @@ async function runSync(
   // just queried — see listCandidatesViaHistory's doc comment for why this
   // must never be swapped for a separately-fetched "now".
   let nextHistoryId: string | null = null;
+  let mode: SyncStats["mode"] = "search";
 
   // A dead refresh token (most commonly Google's 7-day Testing-mode expiry)
   // surfaces right here, on the first real Gmail API call of the run — it's
@@ -281,13 +311,14 @@ async function runSync(
         const result = await listCandidatesViaHistory(gmail, conn.historyId);
         candidateIds = result.candidateIds;
         nextHistoryId = result.historyId;
+        mode = "history";
       } catch (err) {
         if (isInvalidGrantError(err)) throw err; // bubble to the outer catch below — search would fail identically
         console.error(`[gmail-sync] history.list failed for user ${userId}, falling back to full search:`, err instanceof Error ? err.message : err);
-        candidateIds = await listCandidatesViaSearch(gmail, SEARCH_QUERY);
+        candidateIds = await listCandidatesViaSearch(gmail, searchQuery(opts?.lookbackDays), opts?.maxMessages);
       }
     } else {
-      candidateIds = await listCandidatesViaSearch(gmail, SEARCH_QUERY);
+      candidateIds = await listCandidatesViaSearch(gmail, searchQuery(opts?.lookbackDays), opts?.maxMessages);
     }
   } catch (err) {
     if (isInvalidGrantError(err)) {
@@ -341,6 +372,10 @@ async function runSync(
   let failed = 0;
   let processed = skipped;
   const total = candidateIds.length;
+  const stats: SyncStats = {
+    at: new Date().toISOString(), mode, candidates: total, alreadySeen: skipped,
+    noText: 0, noAmount: 0, blocked: 0, notTransaction: 0, viaTemplate: 0, viaGemini: 0, parsed: 0, failed: 0,
+  };
   const newlySynced: { merchant: string | null; bank: string; amount: number }[] = [];
   onProgress?.(processed, total);
 
@@ -373,10 +408,17 @@ async function runSync(
   // and updates sender reputation either way. Does not advance
   // processed/onProgress itself — callers do, since phase 1's inline path
   // and phase 2's deferred path advance at different points.
-  async function finalize(c: CandidateInfo, extracted: ExtractedTransaction | null): Promise<void> {
+  async function finalize(c: CandidateInfo, extracted: ExtractedTransaction | null, reason?: "noAmount"): Promise<void> {
     if (!extracted) {
       await db.gmailSeenMessage.create({ data: { userId, gmailMessageId: c.id } });
-      await recordReputation(userId, c.senderEmail, false);
+      // An email with no amount at all is dropped for free (no Gemini call),
+      // so it says nothing about whether this sender's next email is a real
+      // alert. Only Gemini-judged non-transactions build the streak.
+      if (reason === "noAmount") stats.noAmount++;
+      else {
+        stats.notTransaction++;
+        await recordReputation(userId, c.senderEmail, false);
+      }
       skipped++;
       return;
     }
@@ -391,9 +433,11 @@ async function runSync(
       // silently discarding a last4 that would've matched Axis CC). last4
       // alone is still a real signal even when the LLM's own classification
       // of "how the money moved" is wrong or uncertain.
-      const suggestedCcTemplateId = extracted.last4
-        ? matchCard({ bank: extracted.bank, last4: extracted.last4 }, cards)
-        : null;
+      const last4 = normalizeLast4(extracted.last4);
+      const suggestedCcTemplateId = matchCard(
+        { bank: extracted.bank, last4, isCardPayment: paymentMethod === "CREDIT_CARD" },
+        cards,
+      );
       const { amount, originalCurrency, originalAmount } = await resolveInrAmount(extracted);
 
       const emailReceivedAt = c.internalDate ? new Date(Number(c.internalDate)) : null;
@@ -407,7 +451,7 @@ async function runSync(
           originalCurrency,
           originalAmount,
           merchant: extracted.merchant,
-          last4: extracted.last4,
+          last4,
           date: extracted.date && !isNaN(Date.parse(extracted.date)) ? new Date(extracted.date) : (emailReceivedAt ?? new Date()),
           transactionTime: extracted.transactionTime,
           emailReceivedAt,
@@ -425,6 +469,7 @@ async function runSync(
       await db.gmailSeenMessage.create({ data: { userId, gmailMessageId: c.id } });
       await recordReputation(userId, c.senderEmail, true);
       synced++;
+      stats.parsed++;
       const tx = { merchant: extracted.merchant, bank: extracted.bank ?? "Unknown", amount };
       newlySynced.push(tx);
       await maybePushFirst(tx);
@@ -444,7 +489,7 @@ async function runSync(
     try {
       const full = await gmail.users.messages.get({ userId: "me", id, format: "full" });
       const text = extractPlainText(full.data.payload ?? undefined) || full.data.snippet || "";
-      if (!text) { skipped++; processed++; onProgress?.(processed, total); return; }
+      if (!text) { stats.noText++; skipped++; processed++; onProgress?.(processed, total); return; }
 
       const candidate: CandidateInfo = {
         id,
@@ -458,6 +503,7 @@ async function runSync(
         ? await db.gmailSenderReputation.findUnique({ where: { userId_senderEmail: { userId, senderEmail: candidate.senderEmail } } })
         : null;
       if (isReputationBlocked(rep, candidate.senderEmail)) {
+        stats.blocked++;
         await db.gmailSeenMessage.create({ data: { userId, gmailMessageId: id } });
         // The probe check below is `totalSeen % PROBE_INTERVAL === 0` — if
         // this counter stopped advancing the moment a sender got blocked,
@@ -477,7 +523,7 @@ async function runSync(
       }
 
       if (!hasAmountSignal(text)) {
-        await finalize(candidate, null);
+        await finalize(candidate, null, "noAmount");
         processed++;
         onProgress?.(processed, total);
         return;
@@ -485,6 +531,7 @@ async function runSync(
 
       const templateResult = tryKnownTemplate(text);
       if (templateResult) {
+        stats.viaTemplate++;
         await finalize(candidate, templateResult);
         processed++;
         onProgress?.(processed, total);
@@ -508,14 +555,24 @@ async function runSync(
   // unchanged from before — batching only kicks in when there's genuinely
   // more than one already-fetched candidate in hand, so it never delays a
   // lone new transaction waiting to accumulate a batch. ---
+  // Once Gemini says the quota is gone, every further call this run would
+  // fail the same way. The remaining emails stay unseen and are retried by
+  // the next run (push, manual sync or the daily cron).
+  let quotaHit = false;
+  function onGeminiError(err: unknown): void {
+    if (isQuotaError(err)) quotaHit = true;
+  }
+
   async function classifyIndividually(c: CandidateInfo): Promise<void> {
+    if (quotaHit) return;
     let extracted: ExtractedTransaction | null = null;
     try {
       const { result, usage } = await extractTransaction(c.text);
       extracted = result;
       if (usage) await logGeminiCall(userId, { model: MODEL, batchSize: 1, ...usage });
     } catch (err) {
-      failed++;
+      onGeminiError(err);
+      if (!quotaHit) failed++;
       processed++;
       onProgress?.(processed, total);
       console.error(`[gmail-sync] Gemini extraction failed on message ${c.id}:`, err instanceof Error ? err.message : err);
@@ -526,10 +583,11 @@ async function runSync(
     onProgress?.(processed, total);
   }
 
+  stats.viaGemini = needsGemini.length;
   if (needsGemini.length === 1) {
     await classifyIndividually(needsGemini[0]);
   } else if (needsGemini.length > 1) {
-    for (let i = 0; i < needsGemini.length; i += MAX_BATCH_SIZE) {
+    for (let i = 0; i < needsGemini.length && !quotaHit; i += MAX_BATCH_SIZE) {
       const chunk = needsGemini.slice(i, i + MAX_BATCH_SIZE);
       let results: (ExtractedTransaction | null)[] | null = null;
       try {
@@ -537,10 +595,11 @@ async function runSync(
         results = batchResponse.results;
         if (batchResponse.usage) await logGeminiCall(userId, { model: MODEL, batchSize: chunk.length, ...batchResponse.usage });
       } catch (err) {
-        // Never let a batch failure (malformed response, length mismatch,
-        // network error) lose these candidates — fall back to individual
-        // calls for exactly this chunk instead of failing it outright.
-        console.error(`[gmail-sync] batch extraction failed, falling back to individual calls:`, err instanceof Error ? err.message : err);
+        // A malformed response or length mismatch falls back to individual
+        // calls for this chunk. A quota error does not (it would just fail
+        // 8 more times).
+        onGeminiError(err);
+        console.error(`[gmail-sync] batch extraction failed:`, err instanceof Error ? err.message : err);
       }
 
       if (results) {
@@ -550,17 +609,20 @@ async function runSync(
           onProgress?.(processed, total);
         }
       } else {
-        for (const c of chunk) {
-          await classifyIndividually(c);
-        }
+        for (const c of chunk) await classifyIndividually(c);
       }
     }
+  }
+  if (quotaHit) {
+    stats.quotaHit = true;
+    console.error(`[gmail-sync] Gemini quota exhausted for user ${userId}; remaining emails wait for the next run`);
   }
 
   // Reaching here means the token worked end to end — self-healing in case
   // needsReauth was ever set incorrectly, or a later reconnect raced ahead
   // of some other update.
-  await db.gmailConnection.update({ where: { userId }, data: { lastSyncAt: new Date(), needsReauth: false } });
+  stats.failed = failed;
+  await db.gmailConnection.update({ where: { userId }, data: { lastSyncAt: new Date(), needsReauth: false, lastSyncStats: stats } });
 
   // One summary notification per sync run, not one per transaction — a
   // single real-world purchase can show up as several separate bank

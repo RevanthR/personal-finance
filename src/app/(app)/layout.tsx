@@ -10,19 +10,8 @@ import { PwaInstallBanner } from "@/components/shared/pwa-install-banner";
 import { PullToRefresh } from "@/components/shared/pull-to-refresh";
 import { TrialBanner } from "@/components/shared/trial-banner";
 import { isAccessAllowed, isTrialActive } from "@/lib/plans";
-import { db } from "@/lib/db";
+import { getSyncBadge } from "@/lib/sync-badge";
 import { Suspense } from "react";
-
-// Server-computed so it updates on every navigation and every router.refresh()
-// call, rather than only fetching once on the Sidebar's mount — a stale
-// count is otherwise invisible until a full page reload. Counts every
-// pending item, including ones flagged as likely duplicates on the review
-// screen — those still show up in the list and need a dismiss, so they're
-// still an action item, excluding them just made the badge undercount what
-// was visibly there.
-async function getImportsBadge(userId: string): Promise<number> {
-  return db.parsedTransaction.count({ where: { userId, status: "PENDING" } });
-}
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const session = await getSession();
@@ -43,7 +32,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   }
 
   const showTrialBanner = !isAdmin && isTrialActive(user.trialEndsAt) && !user.planExpiry;
-  const importsBadge = await getImportsBadge(user.id);
+  // Server value so the badge is right on every navigation and refresh.
+  const importsBadge = await getSyncBadge(user.id);
 
   return (
     <PrivacyProvider>

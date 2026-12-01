@@ -25,8 +25,20 @@ const zExtraction = z.object({
 export type ExtractedTransaction = z.infer<typeof zExtraction>;
 
 // Shared between both call sites below and src/lib/gmail/gemini-usage.ts's
-// pricing table, which is keyed by this exact string.
-export const MODEL = "gemini-flash-latest";
+// pricing table, which is keyed by this exact string. Pinned, not an alias:
+// "gemini-flash-latest" was silently repointed (Oct 2026) to a model whose
+// free tier allows 20 requests a day, which broke every sync. Override with
+// GEMINI_MODEL without a code change.
+export const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+
+// Gemini's "quota exhausted" (HTTP 429 / RESOURCE_EXHAUSTED). Retrying the
+// same run only burns more of the quota, so sync stops calling Gemini and
+// leaves those emails unseen for the next run.
+export function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number } | null)?.status;
+  return status === 429 || /RESOURCE_EXHAUSTED|"code":\s*429|quota/i.test(msg);
+}
 
 export interface GeminiCallUsage {
   promptTokens: number;

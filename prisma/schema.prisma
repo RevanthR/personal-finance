@@ -558,6 +558,9 @@ model GmailConnection {
   // Last time a "N transactions still need review" push went out, so a
   // rapid review session (tap, tap, tap) doesn't fire one delivery per tap.
   lastReviewPushAt DateTime?
+  // What the last sync run found and why each email was kept or dropped
+  // (SyncStats in src/lib/gmail/sync.ts). Diagnostics only.
+  lastSyncStats    Json?
 }
 
 enum ParsedTransactionStatus {

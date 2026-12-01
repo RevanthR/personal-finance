@@ -38,6 +38,7 @@ npm run db:generate         # regenerate Prisma client after schema changes
 npm run db:studio           # Prisma Studio
 npm run list-users          # scripts/list-users.ts
 npm run gen-icons           # scripts/gen-icons.mjs
+npm run gmail-rescan        # re-read recent Gmail for all users (recovery after a sync bug)
 ```
 
 Type-check with `npx tsc --noEmit`. See `DEFERRED.md` for parked work.
@@ -130,6 +131,25 @@ NextAuth v5 (beta), Google OAuth + Prisma adapter. `auth()` is the server-side s
 - `getCategoryDisplay` / `getCategoryColor`: handle custom category overrides
 - `EXPENSE_CATEGORIES` / `INCOME_CATEGORIES`: typed arrays for UI chip lists
 
+### Gmail sync (`src/lib/gmail/`)
+Triggers: Pub/Sub push (`/api/gmail/webhook`), the Sync now button, the app shell on open
+(`/api/gmail/refresh`, only if the last run is over 15 minutes old), and the daily cron full scan.
+Pipeline per email: already seen? skip. No amount in text? drop (free). Regex template in
+`known-templates.ts` (one per real bank format, tested)? use it. Otherwise Gemini, batched 8 per call.
+- Each run writes `GmailConnection.lastSyncStats` (counts per outcome, `quotaHit`). Read it first when
+  "transactions are missing".
+- Sender reputation only skips non-financial senders that have never produced a transaction. Bank,
+  card and payment senders are never skipped (the old 3-strike rule silently blocked Axis, HDFC, SBI).
+- Gemini model is pinned (`MODEL` in `extract.ts`, override with `GEMINI_MODEL`). Never use a
+  `-latest` alias: it was repointed in Oct 2026 to a model with a 20/day free quota. On a quota
+  error the run stops calling Gemini and leaves the rest unseen for the next run.
+  To check a key's tier: a 429 naming `generate_content_free_tier_requests` means that key's Cloud
+  project has no billing linked, whatever the AI Studio account pays for.
+- A card spend whose last4 matches no card gets no card suggestion; /imports offers "Add card",
+  and creating a card re-points pending imports with that last4.
+- Google OAuth is in Testing mode: the Gmail token dies 7 days after connecting. `needsReauth`
+  drives the red Sync badge and the /imports banner.
+
 ## Project-specific gotchas
 
 - **DB migrations**: the database was bootstrapped with `db push` only (drift, no history). It is
@@ -155,7 +175,7 @@ Requires `.env` (not committed):
 - `AUTH_GOOGLE_ID` / `AUTH_GOOGLE_SECRET`: Google OAuth
 - `AUTH_SECRET`: NextAuth secret
 - `NEXT_PUBLIC_VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` (a `mailto:` URL): Web Push. All three are required, missing any one silently disables every push notification (`initVapid` logs a one-time error).
-- `GEMINI_API_KEY`: Gmail transaction extraction
+- `GEMINI_API_KEY`: Gmail transaction extraction. Optional `GEMINI_MODEL` overrides the pinned model.
 - `GMAIL_WEBHOOK_SECRET` / `GMAIL_PUBSUB_TOPIC`: Gmail push (Pub/Sub) sync
 - `CRON_SECRET`: authorizes the Vercel Cron routes
 

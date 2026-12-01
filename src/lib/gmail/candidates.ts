@@ -6,7 +6,7 @@ import { runPool } from "./pool";
 // per-message I/O-bound work.
 const CONCURRENCY = 4;
 
-// Mirrors SEARCH_QUERY's subject/from keyword logic in sync.ts, for use
+// Mirrors SEARCH_FILTER's subject/from keyword logic in sync.ts, for use
 // against candidates discovered via history.list (item 5) — Gmail's own
 // server-side `q:` search isn't available on that endpoint, so this is the
 // client-side approximation applied after a cheap metadata-only fetch,
@@ -105,9 +105,23 @@ export async function listCandidatesViaHistory(
   return { candidateIds: [...candidates], historyId };
 }
 
-export async function listCandidatesViaSearch(gmail: gmail_v1.Gmail, query: string): Promise<string[]> {
-  const { data } = await gmail.users.messages.list({ userId: "me", q: query, maxResults: 25 });
-  return (data.messages ?? []).map(m => m.id).filter((id): id is string => !!id);
+// Pages through the search up to `max` results. A single 25-result page
+// used to be the hard cap, so a busy week of bank mail could push real
+// alerts past it. Already-seen ids are dropped cheaply by the caller.
+export async function listCandidatesViaSearch(gmail: gmail_v1.Gmail, query: string, max = 100): Promise<string[]> {
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const { data } = await gmail.users.messages.list({
+      userId: "me",
+      q: query,
+      maxResults: Math.min(100, max - ids.length),
+      pageToken,
+    });
+    for (const m of data.messages ?? []) if (m.id) ids.push(m.id);
+    pageToken = data.nextPageToken ?? undefined;
+  } while (pageToken && ids.length < max);
+  return ids;
 }
 
 export function extractSenderEmail(headers: gmail_v1.Schema$MessagePartHeader[] | undefined): string | null {
