@@ -14,12 +14,13 @@ Personal budgeting PWA (single-owner, small number of users). Recurring expense/
 drive per-month ledgers; credit-card statement carry-forward, chit funds, and a 12-month FY
 projection view sit on top. Web push for reminders.
 
-Deployed to Vercel (project `personal-finance`).
+Deployed to Vercel (project `personal-finance`), functions in `sin1` (Singapore, `vercel.json`), next
+to the database. Moved from US East on 2026-12-01; keep functions and DB in the same region.
 
 ## Stack
 
 - Next.js 16 App Router, PWA
-- Prisma 7 + `@prisma/adapter-pg`, Neon PostgreSQL (pooled)
+- Prisma 7 + `@prisma/adapter-pg`, Neon PostgreSQL (pooled), project in **Singapore** (ap-southeast-1)
 - NextAuth v5 (beta) with Google OAuth + Prisma adapter
 - `@google/genai` (Gemini) for AI features
 - Tailwind v4
