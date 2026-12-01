@@ -159,6 +159,11 @@ Pipeline per email: already seen? skip. No amount in text? drop (free). Regex te
   error the run stops calling Gemini and leaves the rest unseen for the next run.
   To check a key's tier: a 429 naming `generate_content_free_tier_requests` means that key's Cloud
   project has no billing linked, whatever the AI Studio account pays for.
+- Classification helpers: Gemini gets the user's 40 most-used sub-category names (`labels`) so it
+  reuses them; `recallMerchantCategories()` pre-fills from merchant memory, then past entries
+  (exact, prefix, or same brand word); `reconcileClockTime()` fixes banks that print a 12-hour clock
+  without AM/PM (ICICI) using the email's arrival time; `importHint()` flags own-account transfers
+  and salary on /imports; receipts without a card number are matched as duplicates of the bank alert.
 - A card spend whose last4 matches no card gets no card suggestion; /imports offers "Add card",
   and creating a card re-points pending imports with that last4.
 - Google OAuth is in Testing mode: the Gmail token dies 7 days after connecting. `needsReauth`

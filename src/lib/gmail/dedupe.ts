@@ -20,6 +20,10 @@ function istDay(d: Date): string {
 function sameDay(a: Date, b: Date): boolean {
   return istDay(a) === istDay(b);
 }
+function withinADay(a: Date, b: Date): boolean {
+  const days = Math.abs(Date.parse(istDay(a)) - Date.parse(istDay(b))) / 86_400_000;
+  return days <= 1;
+}
 
 // Containment-style overlap — divides by the SMALLER token set, not the
 // larger. Merchant names are often typed as a short abbreviation on one
@@ -172,10 +176,16 @@ export function findParsedTransactionDuplicates(
     const later = sorted[i];
     const earlier = sorted.slice(0, i).find(e =>
       !usedIds.has(e.id) &&
-      sameDay(e.date, later.date) &&
       Math.abs(e.amount - later.amount) <= AMOUNT_EPSILON &&
-      e.last4 && later.last4 && e.last4 === later.last4 &&
-      merchantsMatch(e.merchant, later.merchant),
+      merchantsMatch(e.merchant, later.merchant) &&
+      (
+        // Two alerts for the same card.
+        (sameDay(e.date, later.date) && !!e.last4 && e.last4 === later.last4) ||
+        // A merchant or wallet receipt (no card number: Amazon Pay, Urban
+        // Company, Airtel) for a purchase that also has a bank alert, or a
+        // second receipt for it. Receipts are sometimes dated a day later.
+        ((!e.last4 || !later.last4) && withinADay(e.date, later.date))
+      ),
     );
     if (earlier) {
       usedIds.add(earlier.id);

@@ -37,6 +37,7 @@ export interface ParsedTransactionItem {
   paymentMethod: PaymentMethod;
   transactionType: TransactionType;
   suggestedCcTemplateId: string | null;
+  hint: "ownTransfer" | "salary" | null;
   suggestedSubcategory: string | null;
   possibleMatch: PossibleMatch | null;
   matchedEntry: MatchedEntry | null;
@@ -388,7 +389,7 @@ function TransactionRow({ item, ccCards, customCategories, subCategorySuggestion
   const [addAnyway, setAddAnyway] = useState(false);
   const dismissing = false;
   const settling = false;
-  const hasSuggestion = !!item.possibleMatch || !!item.matchedEntry;
+  const hasSuggestion = !!item.possibleMatch || !!item.matchedEntry || !!item.hint;
 
   function handleDismiss() {
     submit(item.id, { action: "reject" });
@@ -397,6 +398,34 @@ function TransactionRow({ item, ccCards, customCategories, subCategorySuggestion
   function handleSettle() {
     if (!item.matchedEntry) return;
     submit(item.id, { action: "settle", entryId: item.matchedEntry.entryId ?? undefined, cardId: item.matchedEntry.cardId ?? undefined, amount: item.amount }, "Marked as paid");
+  }
+
+  if (item.hint && !item.possibleMatch && !addAnyway) {
+    const why = item.hint === "salary"
+      ? "Looks like your salary. It's already counted in this month's income."
+      : "Looks like money moved between your own accounts, not spending.";
+    return (
+      <Card className="bg-muted/30">
+        <CardContent className="p-3 space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-sm font-medium truncate">{item.merchant ?? item.bank}</p>
+              <p className="text-xs text-muted-foreground">{item.bank} · {METHOD_LABEL[item.paymentMethod]}{item.last4 && ` · •• ${item.last4}`}<TimeNote item={item} /></p>
+            </div>
+            <p className="text-sm font-semibold shrink-0">₹{item.amount.toLocaleString("en-IN")}</p>
+          </div>
+          <div className="text-xs text-muted-foreground bg-background rounded-md p-2 border border-border">{why}</div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="destructive" onClick={handleDismiss}>
+              <X className="w-3.5 h-3.5 mr-1" /> Dismiss
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setAddAnyway(true)}>
+              <Plus className="w-3.5 h-3.5 mr-1" /> Add anyway
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    );
   }
 
   if (item.possibleMatch && !addAnyway) {

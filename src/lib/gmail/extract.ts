@@ -117,14 +117,22 @@ const RESPONSE_SCHEMA = {
 // null if it isn't one / couldn't be confidently parsed. Never throws for
 // bad model output — a malformed or off-schema response is treated the
 // same as "not a transaction" rather than surfaced as a garbled suggestion.
-export async function extractTransaction(emailText: string): Promise<{ result: ExtractedTransaction | null; usage: GeminiCallUsage | null }> {
+// The user's own sub-category names, most used first. Gemini otherwise
+// invents near-synonyms ("Food Delivery" for "Food", "Software" for "Bills")
+// that the user then corrects by hand on every review.
+function withLabels(instruction: string, labels?: string[]): string {
+  if (!labels?.length) return instruction;
+  return instruction + `\n\nFor subcategory, use one of the user's existing labels whenever one fits, spelled exactly as given: ${labels.map(l => JSON.stringify(l)).join(", ")}. Only invent a new short label when none of them fits.`;
+}
+
+export async function extractTransaction(emailText: string, labels?: string[]): Promise<{ result: ExtractedTransaction | null; usage: GeminiCallUsage | null }> {
   const ai = getClient();
 
   const response = await ai.models.generateContent({
     model: MODEL,
     contents: [{ role: "user", parts: [{ text: emailText.slice(0, 8000) }] }],
     config: {
-      systemInstruction: SYSTEM_INSTRUCTION,
+      systemInstruction: withLabels(SYSTEM_INSTRUCTION, labels),
       responseMimeType: "application/json",
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -172,7 +180,7 @@ const BATCH_RESPONSE_SCHEMA = {
 // JSON, non-array response — so the caller can fall back to individual
 // per-email calls instead of ever attributing one email's amount to
 // another.
-export async function extractTransactionsBatch(emailTexts: string[]): Promise<{ results: (ExtractedTransaction | null)[]; usage: GeminiCallUsage | null }> {
+export async function extractTransactionsBatch(emailTexts: string[], labels?: string[]): Promise<{ results: (ExtractedTransaction | null)[]; usage: GeminiCallUsage | null }> {
   if (emailTexts.length === 0) return { results: [], usage: null };
 
   const ai = getClient();
@@ -184,7 +192,7 @@ export async function extractTransactionsBatch(emailTexts: string[]): Promise<{ 
     model: MODEL,
     contents: [{ role: "user", parts: [{ text: combined }] }],
     config: {
-      systemInstruction: BATCH_SYSTEM_INSTRUCTION,
+      systemInstruction: withLabels(BATCH_SYSTEM_INSTRUCTION, labels),
       responseMimeType: "application/json",
       responseSchema: BATCH_RESPONSE_SCHEMA,
     },

@@ -3,6 +3,7 @@ import { getGmailClientForUser, isInvalidGrantError } from "./client";
 import { extractTransaction, extractTransactionsBatch, isQuotaError, MODEL, type ExtractedTransaction } from "./extract";
 import { logGeminiCall } from "./gemini-usage";
 import { matchCard, normalizeLast4 } from "./card-match";
+import { reconcileClockTime } from "./clock-time";
 import { getInrRate } from "./fx-rate";
 import { sendPushToUser, closePushForUser, GMAIL_SYNC_PUSH_TAG } from "@/lib/push";
 import { hasAmountSignal } from "./amount-signal";
@@ -351,6 +352,16 @@ async function runSync(
     console.error(`[gmail-sync] failed to refresh historyId for user ${userId}:`, err instanceof Error ? err.message : err);
   }
 
+  // The user's own sub-category names, most used first, so Gemini reuses them.
+  const labelRows = await db.adHocItem.groupBy({
+    by: ["subCategory"],
+    where: { month: { userId }, subCategory: { not: null }, type: "EXPENSE" },
+    _count: { _all: true },
+    orderBy: { _count: { subCategory: "desc" } },
+    take: 40,
+  });
+  const labels = labelRows.map(r => r.subCategory).filter((l): l is string => !!l);
+
   const cardRows = await db.creditCard.findMany({
     where: { userId, template: { isActive: true } },
     select: { templateId: true, bank: true, network: true, last4: true, template: { select: { name: true } } },
@@ -453,7 +464,7 @@ async function runSync(
           merchant: extracted.merchant,
           last4,
           date: extracted.date && !isNaN(Date.parse(extracted.date)) ? new Date(extracted.date) : (emailReceivedAt ?? new Date()),
-          transactionTime: extracted.transactionTime,
+          transactionTime: reconcileClockTime(extracted.transactionTime, extracted.date, emailReceivedAt),
           emailReceivedAt,
           rawSnippet: c.snippet ?? c.text.slice(0, 200),
           paymentMethod,
@@ -567,7 +578,7 @@ async function runSync(
     if (quotaHit) return;
     let extracted: ExtractedTransaction | null = null;
     try {
-      const { result, usage } = await extractTransaction(c.text);
+      const { result, usage } = await extractTransaction(c.text, labels);
       extracted = result;
       if (usage) await logGeminiCall(userId, { model: MODEL, batchSize: 1, ...usage });
     } catch (err) {
@@ -591,7 +602,7 @@ async function runSync(
       const chunk = needsGemini.slice(i, i + MAX_BATCH_SIZE);
       let results: (ExtractedTransaction | null)[] | null = null;
       try {
-        const batchResponse = await extractTransactionsBatch(chunk.map(c => c.text));
+        const batchResponse = await extractTransactionsBatch(chunk.map(c => c.text), labels);
         results = batchResponse.results;
         if (batchResponse.usage) await logGeminiCall(userId, { model: MODEL, batchSize: chunk.length, ...batchResponse.usage });
       } catch (err) {

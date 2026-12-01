@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { ImportsClient } from "@/components/imports/imports-client";
 import { findExistingMatches, findParsedTransactionDuplicates } from "@/lib/gmail/dedupe";
 import { findEntryMatches } from "@/lib/gmail/entry-match";
+import { importHint } from "@/lib/gmail/hints";
 import { recallMerchantCategories, normalizeMerchantKey } from "@/lib/merchant-memory";
 
 export default async function ImportsPage() {
@@ -12,7 +13,7 @@ export default async function ImportsPage() {
   const userId = session.user.id;
 
   const [user, gmailConnection, ccTemplates, customCategories, subCategorySuggestions, pending] = await Promise.all([
-    db.user.findUnique({ where: { id: userId }, select: { gmailSyncStatus: true } }),
+    db.user.findUnique({ where: { id: userId }, select: { gmailSyncStatus: true, name: true } }),
     db.gmailConnection.findUnique({ where: { userId } }),
     db.lineItemTemplate.findMany({
       where: { userId, category: "CREDIT_CARD", isActive: true },
@@ -80,6 +81,7 @@ export default async function ImportsPage() {
       suggestedSubcategory: p.suggestedSubcategory,
       possibleMatch: matches.get(p.id) ?? dupes.get(p.id) ?? null,
       matchedEntry: entryMatches.get(p.id) ?? null,
+      hint: importHint(p, user?.name ?? null),
       learnedCategory: (() => {
         const key = p.merchant ?? p.bank;
         const memory = key ? merchantMemory.get(normalizeMerchantKey(key)) : undefined;
