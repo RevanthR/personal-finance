@@ -117,6 +117,7 @@ interface ImportsClientProps {
     ccCards: CCCard[];
     customCategories: CustomCat[];
     subCategorySuggestions: SubCategorySuggestion[];
+    autoAdded: { id: string; name: string; amount: number; date: string }[];
     pending: ParsedTransactionItem[];
   };
 }
@@ -343,6 +344,8 @@ export function ImportsClient({ gmail }: ImportsClientProps) {
           )}
         </CardContent>
       </Card>
+
+      {gmail.autoAdded.length > 0 && <AutoAddedList items={gmail.autoAdded} />}
 
       {gmail.connected && grouped.length === 0 && (
         <EmptyState icon={Inbox} title="Nothing pending" description="You're all caught up." />
@@ -652,6 +655,51 @@ function AddForm({ item, ccCards, customCategories, subCategorySuggestions, subm
             </Button>
           )}
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+// Spends added without review because the merchant was filed the same way
+// three times before (src/lib/gmail/auto-add.ts). Undo puts it back in
+// the queue and removes the entry.
+function AutoAddedList({ items }: { items: { id: string; name: string; amount: number; date: string }[] }) {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [undone, setUndone] = useState<Set<string>>(() => new Set());
+  const visible = items.filter(i => !undone.has(i.id));
+  if (visible.length === 0) return null;
+
+  async function undo(id: string) {
+    setUndone(u => new Set(u).add(id));
+    const res = await fetch(`/api/gmail/parsed/${id}/undo`, { method: "POST" });
+    if (!res.ok) {
+      setUndone(u => { const n = new Set(u); n.delete(id); return n; });
+      toast.error("Couldn't undo");
+      return;
+    }
+    bumpSyncBadge(1);
+    router.refresh();
+  }
+
+  return (
+    <Card>
+      <CardContent className="p-3 space-y-2">
+        <button onClick={() => setOpen(o => !o)} className="w-full flex items-center justify-between text-sm">
+          <span className="font-medium">Auto-added ({visible.length})</span>
+          <span className="text-xs text-muted-foreground">{open ? "Hide" : "Show"}</span>
+        </button>
+        {!open && <p className="text-xs text-muted-foreground">Repeat merchants you file the same way are added for you. Undo any you don&apos;t want.</p>}
+        {open && visible.map(i => (
+          <div key={i.id} className="flex items-center justify-between gap-2 text-sm">
+            <div className="min-w-0">
+              <p className="truncate">{i.name}</p>
+              <p className="text-[11px] text-muted-foreground">{format(new Date(i.date), "d MMM")}</p>
+            </div>
+            <span className="tabular-nums shrink-0">₹{i.amount.toLocaleString("en-IN")}</span>
+            <Button size="sm" variant="ghost" className="h-7 text-xs shrink-0" onClick={() => undo(i.id)}>Undo</Button>
+          </div>
+        ))}
       </CardContent>
     </Card>
   );

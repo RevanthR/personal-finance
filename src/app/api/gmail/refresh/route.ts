@@ -6,8 +6,10 @@ import { syncGmailForUser } from "@/lib/gmail/sync";
 export const maxDuration = 60;
 
 // Opening the app counts as "check for new mail" if the last sync is this
-// old. Push (Pub/Sub) normally keeps it fresh; this covers a dropped push.
-const STALE_MS = 15 * 60 * 1000;
+// old. Push (Pub/Sub) normally keeps it fresh; this covers a dropped or
+// broken push. An incremental check is one cheap Gmail call when nothing
+// is new, so it can run often.
+const STALE_MS = 2 * 60 * 1000;
 
 // POST /api/gmail/refresh: called by the app shell on open and on return to
 // the foreground. Returns at once and syncs in the background (after()),

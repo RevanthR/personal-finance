@@ -615,6 +615,10 @@ model ParsedTransaction {
   transactionType       ParsedTransactionType          @default(DEBIT)
   suggestedCcTemplateId String?
   suggestedSubcategory  String?
+  // Set when sync added this automatically (a merchant the user filed the
+  // same way 3 times). adHocItemId is the entry it created, for Undo.
+  autoAddedAt           DateTime?
+  adHocItemId           String?
   // STATEMENT rows only: the payment due date parsed from the email.
   statementDueDate      DateTime?
   createdAt             DateTime                       @default(now())

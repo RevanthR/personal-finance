@@ -19,10 +19,13 @@ export async function startWatch(userId: string): Promise<boolean> {
       requestBody: { topicName, labelIds: ["INBOX"] },
     });
 
+    // Keep an existing sync cursor: overwriting it with "now" on every daily
+    // renewal silently skipped any mail that arrived since the last sync.
+    const existing = await db.gmailConnection.findUnique({ where: { userId }, select: { historyId: true } });
     await db.gmailConnection.update({
       where: { userId },
       data: {
-        historyId: data.historyId ?? null,
+        historyId: existing?.historyId ?? data.historyId ?? null,
         watchExpiration: data.expiration ? new Date(Number(data.expiration)) : null,
       },
     });

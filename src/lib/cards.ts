@@ -88,8 +88,13 @@ export function statementDueInMonth(
 //  - a refund (isCredit): nets out of the cycle it falls in
 //  - a repayment (isCardRepayment): money paid toward the card's bill. It is
 //    NOT a refund, it pays a statement. It goes to the statement that was
-//    current when it was paid, then any older unpaid statement, then the
-//    next statements. Anything left over is credit against the open cycle.
+//    current when it was paid (a payment on the statement day itself pays
+//    the previous one, since the new bill is generated that night), then any
+//    older unpaid statement, then the next statement only while that one is
+//    still an estimate. A bank-confirmed total already has every payment of
+//    its cycle netted in, so applying leftover money to it again would
+//    double count. Leftover becomes credit against the open cycle only when
+//    no bank-confirmed statement has closed since the payment.
 // A CardStatement row adds what the bank said (statementBalance), payments
 // recorded with the Pay button (paidAmount) and cashback.
 
@@ -102,6 +107,11 @@ export type CardCharge = {
 
 /** Below this, an amount still "owed" is rounding, not a real balance. */
 const SLACK = 1;
+/** A statement that received a payment and is short by at most this much
+ * (or 1% of the bill, whichever is smaller) counts as paid: rounding,
+ * a small fee or cashback the app didn't see. */
+const PAID_TOLERANCE = 100;
+const DAY_MS = 86_400_000;
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
 export type CardCycle = {
@@ -189,15 +199,14 @@ export function cardLedger(
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
   for (const p of repayments) {
     let left = p.amount;
-    const target = currentCycleOpen(sd, new Date(p.date)).getTime();
+    const paidAt = new Date(p.date);
+    const target = currentCycleOpen(sd, new Date(paidAt.getTime() - DAY_MS)).getTime();
     const ti = cycles.findIndex(c => c.statementDate.getTime() === target);
+    const later = cycles.filter(c => c.statementDate.getTime() > target);
+    const next = later[0] && !later[0].confirmed ? [later[0]] : [];
     const order = ti < 0
-      ? cycles.filter(c => c.statementDate.getTime() > target)
-      : [
-          cycles[ti],
-          ...cycles.slice(0, ti).filter(c => c.tracked),
-          ...cycles.slice(ti + 1),
-        ];
+      ? next
+      : [cycles[ti], ...cycles.slice(0, ti).filter(c => c.tracked), ...next];
     for (const c of order) {
       if (left <= 0) break;
       const take = Math.min(left, c.outstanding);
@@ -206,9 +215,14 @@ export function cardLedger(
       c.outstanding = r2(c.outstanding - take);
       left = r2(left - take);
     }
-    extraCredit = r2(extraCredit + Math.max(0, left));
+    const confirmedSince = later.some(c => c.confirmed);
+    if (!confirmedSince) extraCredit = r2(extraCredit + Math.max(0, left));
   }
-  for (const c of cycles) if (c.outstanding < SLACK) c.outstanding = 0;
+  for (const c of cycles) {
+    const gotPaid = c.recordedPaid + c.repaid + c.cashback > 0;
+    const tolerance = Math.min(PAID_TOLERANCE, c.gross * 0.01);
+    if (c.outstanding < SLACK || (gotPaid && c.outstanding <= tolerance)) c.outstanding = 0;
+  }
 
   return { cycles, extraCredit };
 }

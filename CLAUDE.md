@@ -100,6 +100,16 @@ from. Nothing per-card is stored per-render.
   never from the stored `paidInFull` flag (that flag is informational only).
 - Older cycles with no `CardStatement` row are assumed settled outside the app; only rows and the
   latest closed cycle can be past due.
+- **Bank bill is the truth.** Statement emails (ICICI, Axis, IndusInd, OneCard formats in
+  `src/lib/gmail/statement-email.ts`) are stored as the confirmed `CardStatement` during sync
+  (`confirmStatementFromEmail`, `confirmedVia: "gmail"`). Manual Confirm is the fallback.
+- Repayment rules (cardLedger): a payment on the statement day pays the previous bill; leftover
+  money never reduces a later **bank-confirmed** bill (the bank already netted it) and only becomes
+  open-cycle credit when no confirmed bill has closed since; a bill short by at most min(Rs 100, 1%)
+  after a payment counts as paid.
+- Check bill (`/api/cards/[cardId]/reconcile`, `CheckBillSheet`): app total vs bank bill for the
+  latest confirmed cycle, every charge with Move/Remove, Sync-rejected alerts for that card with Add,
+  and "add the gap as bank charges".
 - Two ways a card bill gets paid, both landing in the same ledger:
   1. The Pay button or a Gmail "settle": `recordCardPayment()` in `cards-db.ts` writes
      `CardStatement.paidAmount` (oldest unpaid statement first) plus a `CashPayment` row.
@@ -164,6 +174,10 @@ Pipeline per email: already seen? skip. No amount in text? drop (free). Regex te
   (exact, prefix, or same brand word); `reconcileClockTime()` fixes banks that print a 12-hour clock
   without AM/PM (ICICI) using the email's arrival time; `importHint()` flags own-account transfers
   and salary on /imports; receipts without a card number are matched as duplicates of the bank alert.
+- Auto-add (`src/lib/gmail/auto-add.ts`): a debit up to Rs 5,000 from a merchant whose last 3
+  entries had the same category, sub-category and card is approved during sync, unless it could be a
+  duplicate or an own-account transfer. `ParsedTransaction.autoAddedAt` / `adHocItemId` drive the
+  "Auto-added" list and Undo on /imports.
 - A card spend whose last4 matches no card gets no card suggestion; /imports offers "Add card",
   and creating a card re-points pending imports with that last4.
 - Google OAuth is in Testing mode: the Gmail token dies 7 days after connecting. `needsReauth`

@@ -36,6 +36,12 @@ export default async function ImportsPage() {
       orderBy: { date: "desc" },
     }),
   ]);
+  const autoAdded = await db.parsedTransaction.findMany({
+    where: { userId, status: "APPROVED", autoAddedAt: { gte: weekAgo() } },
+    select: { id: true, merchant: true, bank: true, amount: true, date: true },
+    orderBy: { autoAddedAt: "desc" },
+    take: 30,
+  });
 
   // Independent lookups, run together.
   const [matches, entryMatches, merchantMemory] = await Promise.all([
@@ -63,6 +69,7 @@ export default async function ImportsPage() {
     ccCards: ccTemplates.map(t => ({ templateId: t.id, name: t.name, last4: t.creditCard?.last4 ?? null })),
     customCategories,
     subCategorySuggestions,
+    autoAdded: autoAdded.map(a => ({ id: a.id, name: a.merchant ?? a.bank, amount: a.amount, date: a.date.toISOString() })),
     pending: pending.map(p => ({
       id: p.id,
       bank: p.bank,
@@ -96,4 +103,9 @@ export default async function ImportsPage() {
   };
 
   return <ImportsClient gmail={JSON.parse(JSON.stringify(gmail))} />;
+}
+
+// A week back from now (outside the component, so render stays pure).
+function weekAgo(): Date {
+  return new Date(new Date().getTime() - 7 * 86_400_000);
 }

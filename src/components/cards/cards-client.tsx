@@ -15,6 +15,8 @@ import { usePrivacy } from "@/contexts/privacy-context";
 import { toast } from "sonner";
 import { Plus, Pencil, Trash2, CreditCard, CheckCircle2, ChevronDown } from "lucide-react";
 import { CardStatementSheet } from "./card-statement-sheet";
+import { CheckBillSheet } from "./check-bill-sheet";
+import { useSearchParams } from "next/navigation";
 
 // ── Types (dates arrive as ISO strings after server serialisation) ───────────
 
@@ -99,9 +101,10 @@ const STATUS_LABEL: Record<Status["status"], { text: string; tone: string }> = {
 // ── One card ────────────────────────────────────────────────────────────────
 
 function CardTile({
-  card, onEdit, onDelete, onChanged,
+  card, otherCards, onEdit, onDelete, onChanged,
 }: {
   card: CardOverview;
+  otherCards: { cardId: string; name: string }[];
   onEdit: () => void;
   onDelete: () => void;
   onChanged: () => void;
@@ -117,6 +120,8 @@ function CardTile({
   const [payInput, setPayInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [showStatements, setShowStatements] = useState(false);
+  // /cards?check=<cardId> (from the dashboard) opens the bill check.
+  const [checking, setChecking] = useState(useSearchParams().get("check") === card.cardId);
 
   const dueDays = daysUntil(s.paymentDueDate);
   const utilPct = s.utilisation != null ? Math.round(s.utilisation * 100) : null;
@@ -204,8 +209,20 @@ function CardTile({
           </div>
         )}
 
-        {s.reconciliation && (
-          <p className="text-[11px] leading-snug text-muted-foreground">{reconciliationText(s.reconciliation, fmt)}</p>
+        {s.statementConfirmed && (
+          <button onClick={() => setChecking(true)} className={cn(
+            "w-full flex items-center justify-between gap-2 text-xs rounded-lg px-3 py-2 text-left",
+            s.reconciliation ? "bg-warning-bg/60" : "bg-muted/40",
+          )}>
+            <span className="text-muted-foreground">
+              {s.reconciliation
+                ? <>App {fmt(Math.round(s.reconciliation.logged))} vs bank {fmt(Math.round(s.reconciliation.statement))}</>
+                : <>Matches the bank bill</>}
+            </span>
+            <span className={cn("font-medium shrink-0", s.reconciliation ? "text-warning" : "text-muted-foreground")}>
+              {s.reconciliation ? `${s.reconciliation.delta > 0 ? "+" : "-"}${fmt(Math.round(Math.abs(s.reconciliation.delta)))} · Check` : "Check"}
+            </span>
+          </button>
         )}
 
         {/* This cycle's spend */}
@@ -295,6 +312,17 @@ function CardTile({
           </div>
         </div>
       </CardContent>
+
+      {checking && (
+        <CheckBillSheet
+          open={checking}
+          onOpenChange={setChecking}
+          cardId={card.cardId}
+          cardName={card.name}
+          otherCards={otherCards}
+          fmt={fmt}
+        />
+      )}
 
       {showStatements && (
         <CardStatementSheet
@@ -450,6 +478,7 @@ export function CardsClient({ cards: initial }: { cards: CardOverview[] }) {
             <CardTile
               key={card.cardId}
               card={card}
+              otherCards={cards.filter(c => c.cardId !== card.cardId && c.isActive).map(c => ({ cardId: c.cardId, name: c.name }))}
               onEdit={() => setEditing(card)}
               onDelete={() => setConfirmDelete(card)}
               onChanged={refresh}

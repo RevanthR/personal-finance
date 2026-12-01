@@ -311,3 +311,45 @@ describe("card repayments and payments", () => {
     expect(r.amount).toBe(3000);
   });
 });
+
+// Rules added after real Nov 2026 data went wrong (see cardLedger comment).
+describe("repayments against bank-confirmed bills", () => {
+  const card = { statementDay: 15, dueDateDay: 5, creditLimit: null };
+  const charge = (date: string, amount: number): CardCharge => ({ date, amount });
+  const repay = (date: string, amount: number): CardCharge => ({ date, amount, isCredit: true, isCardRepayment: true });
+
+  it("old leftover credit does not reduce a later confirmed bill", () => {
+    const statements = [
+      row({ statementDate: "2026-07-15", statementBalance: 20000, confirmedAt: "2026-07-16", paidAmount: 20000 }),
+      row({ statementDate: "2026-08-15", statementBalance: 40000, confirmedAt: "2026-08-16", paidAmount: 40000 }),
+      row({ statementDate: "2026-11-15", paymentDueDate: "2026-12-05", statementBalance: 81229, confirmedAt: "2026-11-18" }),
+    ];
+    // Recorded with Pay and again as a Gmail repayment: the duplicate is leftover.
+    const s = cardStatus(card, statements, [repay("2026-08-12", 23654)], new Date("2026-12-01T06:00:00Z"));
+    expect(s.statementBalance).toBe(81229);
+  });
+
+  it("a payment on the statement day pays the previous bill", () => {
+    const c2 = { statementDay: 2, dueDateDay: 20, creditLimit: null };
+    const statements = [
+      row({ statementDate: "2026-10-02", statementBalance: 39226, confirmedAt: "2026-10-03" }),
+      row({ statementDate: "2026-11-02", statementBalance: 49203, confirmedAt: "2026-11-03" }),
+    ];
+    const s = cardStatus(c2, statements, [repay("2026-11-02", 39800)], new Date("2026-11-10T06:00:00Z"));
+    expect(s.pastDue).toBe(0);
+    expect(s.statementBalance).toBe(49203);
+  });
+
+  it("a payment short of the bill by rounding counts as paid", () => {
+    const statements = [row({ statementDate: "2026-11-15", statementBalance: 10056, confirmedAt: "2026-11-16" })];
+    const s = cardStatus(card, statements, [charge("2026-11-01", 10000), repay("2026-11-20", 10006.53)], new Date("2026-12-01T06:00:00Z"));
+    expect(s.statementBalance).toBe(0);
+    expect(s.status).toBe("paid");
+  });
+
+  it("an unpaid small bill is still owed", () => {
+    const statements = [row({ statementDate: "2026-11-15", statementBalance: 80, confirmedAt: "2026-11-16" })];
+    const s = cardStatus(card, statements, [charge("2026-11-01", 80)], new Date("2026-12-01T06:00:00Z"));
+    expect(s.statementBalance).toBe(80);
+  });
+});

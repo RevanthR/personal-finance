@@ -19,70 +19,75 @@ function daysUntil(iso: string | null): number | null {
   return Math.round((new Date(iso).getTime() - today.getTime()) / 86400000);
 }
 
-const STATUS: Record<CardOverview["status"]["status"], { label: string; tone: string }> = {
-  unconfigured: { label: "Set up", tone: "bg-muted text-muted-foreground" },
-  open: { label: "Spending", tone: "bg-muted text-muted-foreground" },
-  awaiting: { label: "Confirm", tone: "bg-warning-bg text-warning" },
-  confirmed: { label: "Due", tone: "bg-warning-bg text-warning" },
-  paid: { label: "Paid", tone: "bg-positive-bg text-positive" },
-  pastdue: { label: "Past due", tone: "bg-negative-bg text-negative" },
-};
+function dueText(iso: string | null): string {
+  const d = daysUntil(iso);
+  if (d == null) return "";
+  if (d < 0) return `${-d}d overdue`;
+  if (d === 0) return "due today";
+  return `due in ${d}d`;
+}
 
+// One card, three facts: what is owed now, the bill it comes from, and
+// what has been spent since that bill. The bank's statement email fills
+// the bill in automatically; until it arrives the bill is an estimate.
 function CardRow({ card, fmt }: { card: CardOverview; fmt: (v: number) => string }) {
   const router = useRouter();
   const s = card.status;
   const [busy, setBusy] = useState(false);
-  const meta = STATUS[s.status];
-  const dueDays = daysUntil(s.paymentDueDate);
+  const owed = Math.round(s.statementBalance + s.pastDue);
+  const bill = Math.round(s.statementGross);
+  const paidSoFar = Math.max(0, bill - Math.round(s.statementBalance));
+  const spentSince = Math.round(s.unbilledSpends);
 
-  async function post(path: string, body: unknown) {
+  async function pay() {
     setBusy(true);
     try {
-      const res = await fetch(`/api/cards/${card.cardId}/${path}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      const res = await fetch(`/api/cards/${card.cardId}/pay`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ full: true }),
       });
       if (!res.ok) { toast.error((await res.json().catch(() => ({}))).error ?? "Something went wrong"); return; }
       router.refresh();
     } finally { setBusy(false); }
   }
 
-  const headline =
-    s.status === "awaiting" ? { label: "Statement", value: s.statementBalance, note: "estimated" }
-    : s.status === "paid" ? { label: "Statement", value: 0, note: "paid" }
-    : s.status === "open" || s.status === "unconfigured" ? { label: "This cycle", value: s.unbilledSpends, note: "" }
-    : { label: "Now owed", value: s.statementBalance + s.pastDue, note: s.statementConfirmed ? "confirmed" : "estimated" };
+  const badge =
+    s.status === "pastdue" ? { label: dueText(s.paymentDueDate) || "Overdue", tone: "bg-negative-bg text-negative" }
+    : s.status === "confirmed" ? { label: dueText(s.paymentDueDate) || "Due", tone: "bg-warning-bg text-warning" }
+    : s.status === "awaiting" ? { label: "Estimate", tone: "bg-muted text-muted-foreground" }
+    : s.status === "paid" ? { label: "Paid", tone: "bg-positive-bg text-positive" }
+    : { label: "No bill yet", tone: "bg-muted text-muted-foreground" };
+
+  const billLine =
+    s.status === "unconfigured" ? "Set a statement date to track bills"
+    : s.status === "open" ? "First bill not generated yet"
+    : s.status === "paid" ? `Bill ${fmt(bill)} paid`
+    : s.status === "awaiting" ? `Bill estimate${s.paymentDueDate ? ` · due ${fmtDate(s.paymentDueDate)}` : ""} · bank statement not in yet`
+    : `Bill ${fmt(bill)}${paidSoFar > 0 ? `, ${fmt(paidSoFar)} paid` : ""}${s.paymentDueDate ? ` · due ${fmtDate(s.paymentDueDate)}` : ""}`;
+
+  const headline = s.status === "open" || s.status === "unconfigured" ? spentSince : owed;
+  const canPay = (s.status === "confirmed" || s.status === "pastdue" || s.status === "awaiting") && owed > 0;
 
   return (
     <div className={cn("rounded-xl border bg-card p-3", s.status === "pastdue" && "border-negative/40")}>
       <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="text-sm font-semibold truncate">{card.name}</p>
-          <p className="text-[11px] text-muted-foreground">
-            {headline.label}
-            {s.paymentDueDate && s.status !== "paid" && s.status !== "open" && (
-              <> · due {fmtDate(s.paymentDueDate)}{dueDays != null && ` (${dueDays < 0 ? `${-dueDays}d late` : dueDays === 0 ? "today" : `${dueDays}d`})`}</>
-            )}
-          </p>
-        </div>
+        <p className="text-sm font-semibold truncate min-w-0">{card.name}</p>
         <div className="flex items-center gap-2 shrink-0">
-          <span className="text-sm font-semibold tabular-nums">{headline.value > 0 || headline.label !== "This cycle" ? fmt(Math.round(headline.value)) : fmt(0)}</span>
-          <span className={cn("text-[10px] font-medium px-1.5 py-0.5 rounded-full", meta.tone)}>{meta.label}</span>
+          <span className="text-sm font-semibold tabular-nums">{s.status === "awaiting" ? "~" : ""}{fmt(headline)}</span>
+          <span className={cn("text-[10px] font-medium px-1.5 py-0.5 rounded-full", badge.tone)}>{badge.label}</span>
         </div>
       </div>
-
-      {(s.status === "open" || s.status === "confirmed" || s.status === "pastdue" || s.status === "awaiting") && s.unbilledSpends > 0 && s.status !== "open" && (
-        <p className="text-[11px] text-muted-foreground mt-1.5">+{fmt(Math.round(s.unbilledSpends))} spent this cycle</p>
+      <p className="text-[11px] text-muted-foreground mt-0.5">{billLine}</p>
+      {spentSince > 0 && s.status !== "open" && s.status !== "unconfigured" && (
+        <p className="text-[11px] text-muted-foreground">Spent since bill {fmt(spentSince)}</p>
       )}
-
-      {s.status === "awaiting" && (
-        <Button size="sm" className="w-full h-8 text-xs mt-2" disabled={busy}
-          onClick={() => post("confirm", { statementBalance: Math.round(s.statementEstimated) })}>
-          Confirm {fmt(Math.round(s.statementEstimated))}
-        </Button>
+      {s.reconciliation && (
+        <Link href={`/cards?check=${card.cardId}`} className="block text-[11px] text-warning mt-0.5">
+          App differs from bank bill by {fmt(Math.round(Math.abs(s.reconciliation.delta)))} · Check
+        </Link>
       )}
-      {(s.status === "confirmed" || s.status === "pastdue") && s.statementBalance + s.pastDue > 0 && (
-        <Button size="sm" className="w-full h-8 text-xs mt-2" disabled={busy} onClick={() => post("pay", { full: true })}>
-          Mark paid ({fmt(Math.round(s.statementBalance + s.pastDue))})
+      {canPay && (
+        <Button size="sm" className="w-full h-8 text-xs mt-2" disabled={busy} onClick={pay}>
+          Mark {fmt(owed)} paid
         </Button>
       )}
     </div>
@@ -94,7 +99,7 @@ export function DashboardCards({ cards, fmt }: { cards: CardOverview[]; fmt: (v:
   if (active.length === 0) return null;
 
   // Cards that need a look sort first.
-  const rank = (c: CardOverview) => ({ pastdue: 0, awaiting: 1, confirmed: 2, open: 3, unconfigured: 3, paid: 4 }[c.status.status]);
+  const rank = (c: CardOverview) => ({ pastdue: 0, confirmed: 1, awaiting: 2, open: 3, unconfigured: 3, paid: 4 }[c.status.status]);
   const sorted = [...active].sort((a, b) => rank(a) - rank(b));
 
   return (

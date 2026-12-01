@@ -4,6 +4,9 @@ import { extractTransaction, extractTransactionsBatch, isQuotaError, MODEL, type
 import { logGeminiCall } from "./gemini-usage";
 import { matchCard, normalizeLast4 } from "./card-match";
 import { reconcileClockTime } from "./clock-time";
+import { isStatementEmail, parseStatementEmail, matchStatementCard } from "./statement-email";
+import { confirmStatementFromEmail } from "@/lib/cards-db";
+import { maybeAutoAdd } from "./auto-add";
 import { getInrRate } from "./fx-rate";
 import { sendPushToUser, closePushForUser, GMAIL_SYNC_PUSH_TAG } from "@/lib/push";
 import { hasAmountSignal } from "./amount-signal";
@@ -236,6 +239,10 @@ export type SyncStats = {
   notTransaction: number;
   viaTemplate: number;
   viaGemini: number;
+  // Card statement emails whose bill total was stored on the card.
+  statements?: number;
+  // Repeat-merchant spends added without review (auto-add.ts).
+  autoAdded?: number;
   parsed: number;
   failed: number;
   // Gemini quota ran out mid-run; the rest wait for the next run.
@@ -352,6 +359,8 @@ async function runSync(
     console.error(`[gmail-sync] failed to refresh historyId for user ${userId}:`, err instanceof Error ? err.message : err);
   }
 
+  const userName = (await db.user.findUnique({ where: { id: userId }, select: { name: true } }))?.name ?? null;
+
   // The user's own sub-category names, most used first, so Gemini reuses them.
   const labelRows = await db.adHocItem.groupBy({
     by: ["subCategory"],
@@ -364,7 +373,7 @@ async function runSync(
 
   const cardRows = await db.creditCard.findMany({
     where: { userId, template: { isActive: true } },
-    select: { templateId: true, bank: true, network: true, last4: true, template: { select: { name: true } } },
+    select: { id: true, templateId: true, bank: true, network: true, last4: true, template: { select: { name: true, statementDay: true, dueDateDay: true } } },
   });
   const cards = cardRows.map(c => ({ templateId: c.templateId, name: c.template.name, bank: c.bank, network: c.network, last4: c.last4 }));
 
@@ -453,7 +462,7 @@ async function runSync(
 
       const emailReceivedAt = c.internalDate ? new Date(Number(c.internalDate)) : null;
 
-      await db.parsedTransaction.create({
+      const row = await db.parsedTransaction.create({
         data: {
           userId,
           gmailMessageId: c.id,
@@ -479,6 +488,7 @@ async function runSync(
       // being silently and permanently lost.
       await db.gmailSeenMessage.create({ data: { userId, gmailMessageId: c.id } });
       await recordReputation(userId, c.senderEmail, true);
+      if (await maybeAutoAdd(row, userName).catch(() => false)) stats.autoAdded = (stats.autoAdded ?? 0) + 1;
       synced++;
       stats.parsed++;
       const tx = { merchant: extracted.merchant, bank: extracted.bank ?? "Unknown", amount };
@@ -527,6 +537,27 @@ async function runSync(
           where: { userId_senderEmail: { userId, senderEmail: candidate.senderEmail! } },
           data: { totalSeen: { increment: 1 } },
         });
+        skipped++;
+        processed++;
+        onProgress?.(processed, total);
+        return;
+      }
+
+      // A "your statement is ready" email is not a transaction: its total
+      // due becomes that card's confirmed bill.
+      if (isStatementEmail(text)) {
+        const bill = parseStatementEmail(text);
+        const row = bill ? matchStatementCard(bill, cardRows) : null;
+        const card = row ? cardRows.find(c => c.id === row.id) : undefined;
+        if (bill && card) {
+          await confirmStatementFromEmail(
+            { id: card.id, userId, statementDay: card.template.statementDay, dueDateDay: card.template.dueDateDay },
+            bill,
+            candidate.internalDate ? new Date(Number(candidate.internalDate)) : new Date(),
+          );
+          stats.statements = (stats.statements ?? 0) + 1;
+        }
+        await db.gmailSeenMessage.create({ data: { userId, gmailMessageId: id } });
         skipped++;
         processed++;
         onProgress?.(processed, total);

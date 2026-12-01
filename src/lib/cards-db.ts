@@ -330,3 +330,28 @@ export async function rekeyCardStatements(client: DbClient, templateId: string) 
     await client.cardStatement.update({ where: { id: s.id }, data: { statementDate, cycleStart, paymentDueDate } });
   }
 }
+
+/**
+ * Store the bank's own bill total from a statement email as the confirmed
+ * figure for the cycle that closed just before the email arrived. The
+ * bank's number replaces any estimate or earlier manual entry.
+ */
+export async function confirmStatementFromEmail(
+  card: CardKey,
+  bill: { totalDue: number; dueDate: string | null },
+  emailAt: Date,
+): Promise<void> {
+  if (card.statementDay == null) return;
+  const stmt = await getOrCreateLatestStatement(db, card, emailAt);
+  if (!stmt) return;
+  await db.cardStatement.update({
+    where: { id: stmt.id },
+    data: {
+      statementBalance: bill.totalDue,
+      confirmedAt: new Date(),
+      confirmedVia: "gmail",
+      ...(bill.dueDate ? { paymentDueDate: new Date(`${bill.dueDate}T00:00:00Z`) } : {}),
+      paidInFull: stmt.paidAmount + stmt.cashback >= bill.totalDue - 1,
+    },
+  });
+}
