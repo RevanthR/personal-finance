@@ -21,9 +21,14 @@ PGBIN=$(brew --prefix postgresql@17 2>/dev/null)/bin
 
 DUMP=$(mktemp -d)/db.dump
 echo "Dumping current database..."
-"$PGBIN/pg_dump" "$OLD" --format=custom --no-owner --no-privileges --file "$DUMP"
+"$PGBIN/pg_dump" "$OLD" --format=custom --schema=public --no-owner --no-privileges --file "$DUMP"
 
 echo "Restoring into new database..."
+# The dump recreates the public schema. A fresh Neon database already has
+# an empty one, so drop it first, but only if it holds no tables.
+EXISTING=$(psql "$NEW" -X -A -t -c "select count(*) from pg_tables where schemaname='public'")
+[ "$EXISTING" = "0" ] || { echo "New database already has $EXISTING tables. Refusing to overwrite."; exit 1; }
+psql "$NEW" -X -q -c "drop schema public cascade"
 "$PGBIN/pg_restore" --dbname "$NEW" --no-owner --no-privileges --exit-on-error "$DUMP"
 
 echo "Comparing row counts (old vs new)..."
