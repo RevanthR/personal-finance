@@ -39,6 +39,7 @@ npm run db:studio           # Prisma Studio
 npm run list-users          # scripts/list-users.ts
 npm run gen-icons           # scripts/gen-icons.mjs
 npm run gmail-rescan        # re-read recent Gmail for all users (recovery after a sync bug)
+bash scripts/move-db.sh     # copy the DB to NEW_DATABASE_URL_UNPOOLED and compare row counts
 ```
 
 Type-check with `npx tsc --noEmit`. See `DEFERRED.md` for parked work.
@@ -123,8 +124,20 @@ income templates (with pending-amount promotion applied). `getProjectedIncome` r
 income changes. Falls back to the last actual month's `salaryIncome` if no income templates exist.
 
 ### Auth
-NextAuth v5 (beta), Google OAuth + Prisma adapter. `auth()` is the server-side session accessor.
-`session.user.role` and `session.user.isActive` are injected via the session callback.
+NextAuth v5 (beta), Google OAuth + Prisma adapter, **JWT sessions** (encrypted cookie, no DB call per
+request). The `jwt` callback puts role, isActive and plan dates in the token and re-reads them from
+the DB every 5 minutes (`CLAIMS_TTL_MS`). Because those claims can be slightly stale, the plan gate
+(`hasPlanAccess()` in `src/lib/access.ts`, used by the app layout and `requireApiUser()`) re-checks the
+DB before blocking anyone. Use `getSession()` (request-deduped) in pages, not `auth()`.
+
+### Speed rules
+- `staleTimes.dynamic = 30` in `next.config.ts`: visited pages are reused for 30s on tab switches.
+  `FreshAfterMutation` (in the app layout) marks the cache stale after any non-GET `/api/` call and
+  refreshes the next page opened. Pages that edit via local state need nothing extra.
+- Sync review is optimistic: the row hides on tap, `PATCH /api/gmail/parsed/[id]` runs in the
+  background, side effects run in `after()`. Review rules live in `src/lib/gmail/review.ts`.
+- Every page under `(app)` has a `loading.tsx`. Keep it that way for new pages.
+- Run independent queries with `Promise.all`; no sequential awaits for unrelated data.
 
 ### Key utilities (`src/lib/utils.ts`)
 - `CATEGORY_LABELS` / `CATEGORY_COLORS`: display name and hex color per category key
