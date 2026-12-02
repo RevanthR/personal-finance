@@ -47,6 +47,7 @@ export async function GET(req: NextRequest) {
   // every connection (watch renewal + a full-scan sync + maybe a Gemini
   // call each) can blow past maxDuration and leave later users unprocessed.
   await runPool(connections, 3, async ({ userId, connectedAt, reminderSentAt }) => {
+    await db.gmailConnection.update({ where: { userId }, data: { lastCronAt: new Date() } }).catch(() => {});
     const ok = await startWatch(userId);
     if (ok) stats.renewed++;
     else stats.failed++;

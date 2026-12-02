@@ -571,6 +571,10 @@ model GmailConnection {
   // What the last sync run found and why each email was kept or dropped
   // (SyncStats in src/lib/gmail/sync.ts). Diagnostics only.
   lastSyncStats    Json?
+  // Last time Gmail's push notification reached /api/gmail/webhook, and the
+  // daily cron ran, for diagnosing "transactions only show when I open the app".
+  lastPushAt       DateTime?
+  lastCronAt       DateTime?
 }
 
 enum ParsedTransactionStatus {

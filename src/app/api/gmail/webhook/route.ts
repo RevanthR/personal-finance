@@ -50,6 +50,7 @@ export async function POST(req: NextRequest) {
   });
 
   if (conn) {
+    await db.gmailConnection.update({ where: { userId: conn.userId }, data: { lastPushAt: new Date() } }).catch(() => {});
     after(async () => {
       try {
         await syncGmailForUser(conn.userId);
