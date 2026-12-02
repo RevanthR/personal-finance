@@ -4,7 +4,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { validate, zName, zDay, zMoney } from "@/lib/validation";
 import { revalidatePath } from "next/cache";
-import { rekeyCardStatements } from "@/lib/cards-db";
 
 const CardPatchSchema = z.object({
   name:         zName.optional(),
@@ -15,6 +14,10 @@ const CardPatchSchema = z.object({
   dueDateDay:   zDay.nullable().optional(),
   creditLimit:  zMoney.nullable().optional(),
   isActive:     z.boolean().optional(),
+  // Billed together with another card (one statement); null to unlink.
+  billedWithCardId: z.string().nullable().optional(),
+  // What was owed when tracking began (used until the first bank bill).
+  openingBalance:   z.number().finite().min(-10_000_000).max(10_000_000).nullable().optional(),
 });
 
 // PATCH — update card metadata
@@ -35,7 +38,12 @@ export async function PATCH(
 
   const parsed = validate(CardPatchSchema, await req.json());
   if (!parsed.ok) return parsed.response;
-  const { name, bank, network, last4, statementDay, dueDateDay, creditLimit, isActive } = parsed.data;
+  const { name, bank, network, last4, statementDay, dueDateDay, creditLimit, isActive, billedWithCardId, openingBalance } = parsed.data;
+  if (billedWithCardId) {
+    if (billedWithCardId === cardId) return NextResponse.json({ error: "A card can't be billed with itself" }, { status: 400 });
+    const parent = await db.creditCard.findFirst({ where: { id: billedWithCardId, userId: me.id, billedWithCardId: null }, select: { id: true } });
+    if (!parent) return NextResponse.json({ error: "Card not found" }, { status: 400 });
+  }
 
   // Update template fields (name, statementDay, dueDateDay, creditLimit, isActive)
   if (name !== undefined || statementDay !== undefined || dueDateDay !== undefined || creditLimit !== undefined || isActive !== undefined) {
@@ -49,10 +57,6 @@ export async function PATCH(
         ...(isActive     !== undefined && { isActive }),
       },
     });
-    if (statementDay !== undefined || dueDateDay !== undefined) {
-      // Keep confirmed figures and payments attached to their cycles.
-      await rekeyCardStatements(db, card.templateId);
-    }
   }
 
   const updated = await db.creditCard.update({
@@ -61,6 +65,8 @@ export async function PATCH(
       ...(bank    !== undefined && { bank:    bank    ?? null }),
       ...(network !== undefined && { network: network ?? null }),
       ...(last4   !== undefined && { last4:   last4   ?? null }),
+      ...(billedWithCardId !== undefined && { billedWithCardId: billedWithCardId ?? null }),
+      ...(openingBalance   !== undefined && { openingBalance: openingBalance ?? null, openingDate: openingBalance == null ? null : new Date() }),
     },
     include: {
       template: {

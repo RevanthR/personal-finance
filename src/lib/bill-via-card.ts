@@ -5,7 +5,7 @@ import type { Category } from "@/generated/prisma/client";
 // credit card instead of paying cash. When that happens the bill is no
 // longer owed, but the card now carries that spend — so we log it as a
 // real charge on the card (an AdHocItem tagged with ccTemplateId). That
-// makes it flow through cardStatus() / getCardBillsByMonth exactly like
+// makes it flow through the card passbook (src/lib/card-ledger.ts) / getCardBillsByMonth exactly like
 // any other card spend: this cycle's unbilled spend now, a statement line
 // once the cycle closes. Without this the amount vanished from every
 // "still owed" figure.

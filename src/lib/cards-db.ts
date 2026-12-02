@@ -1,19 +1,47 @@
 import { db } from "@/lib/db";
-import type { Prisma } from "@/generated/prisma/client";
+import { monthYearOf } from "@/lib/utils";
+import { currentCycleOpen } from "@/lib/cards";
 import {
-  cardStatus, cardBillForMonth, cardLedger, currentCycleOpen, prevStatementDate, dueDateFor, statementDateFor,
-  type CardStatementRow, type CardStatusResult, type CardBillBasis, type CardCycle,
-} from "@/lib/cards";
-import { recordCardCashDelta } from "@/lib/cash-payment";
+  cardView, entryKindOf, spendByMonth, findDuplicatePayment,
+  type CardView, type LedgerEntry, type Bill, type BillLine, type EntryKind,
+} from "@/lib/card-ledger";
 
-type DbClient = typeof db | Prisma.TransactionClient;
+// Database side of the card passbook (rules in src/lib/card-ledger.ts).
+// Entries are AdHocItem rows tagged with ccTemplateId; bills are
+// CardStatement rows holding the bank's figure. Nothing per card is stored
+// beyond those: every screen derives its numbers here.
 
-// Charges older than this can't affect any current figure and only bloat
-// the payload. 14 months covers the current cycle plus a year of history
-// for the statement list.
-const CHARGE_WINDOW_MONTHS = 14;
+// Entries older than this can't affect any figure on screen. 14 months
+// covers a year of bill history.
+const ENTRY_WINDOW_MONTHS = 14;
+const r2 = (n: number) => Math.round(n * 100) / 100;
 
-export type CardChargeRow = { id: string; date: Date; amount: number; isCredit: boolean; isCardRepayment: boolean; name: string };
+export type CardEntryRow = { id: string; date: Date; amount: number; kind: EntryKind; name: string; isCredit: boolean; isCardRepayment: boolean };
+
+/** The status shape the dashboard and reminders read, filled from the passbook view. */
+export type CardStatusResult = {
+  status: "unconfigured" | "open" | "awaiting" | "confirmed" | "paid" | "pastdue";
+  /** Left to pay on the latest bank bill. */
+  statementBalance: number;
+  /** The latest bank bill's total due. */
+  statementGross: number;
+  statementConfirmed: boolean;
+  /** What the app's entries say the latest bill should be. */
+  statementEstimated: number;
+  /** Spending since the latest bill. */
+  unbilledSpends: number;
+  /** Always 0: an overdue bill's amount is in statementBalance (status "pastdue"). */
+  pastDue: number;
+  /** Owed on the card right now. */
+  currentBalance: number;
+  availableCredit: number | null;
+  utilisation: number | null;
+  cycleOpenDate: Date | null;
+  lastStatementDate: Date | null;
+  paymentDueDate: Date | null;
+  reconciliation: { logged: number; statement: number; delta: number } | null;
+  unpaidStatements: { statementDate: Date; dueDate: Date; outstanding: number; confirmed: boolean }[];
+};
 
 export type CardOverview = {
   cardId: string;
@@ -26,58 +54,86 @@ export type CardOverview = {
   dueDateDay: number | null;
   creditLimit: number | null;
   isActive: boolean;
+  /** Set when this card's entries count toward another card's bill. */
+  billedWith: { cardId: string; name: string } | null;
+  view: CardView;
   status: CardStatusResult;
-  /** Closed billing cycles, newest first, for the statement history sheet. */
-  cycles: CardCycle[];
-  charges: CardChargeRow[];
+  /** Newest first. Includes linked cards' entries for a parent card. */
+  entries: CardEntryRow[];
 };
 
-function toRow(s: {
-  statementDate: Date; paymentDueDate: Date; statementBalance: number | null;
-  confirmedAt: Date | null; paidAmount: number; paidInFull: boolean; paidAt: Date | null; cashback: number;
-}): CardStatementRow {
+function toStatus(v: CardView, limit: number | null, linked: boolean): CardStatusResult {
+  const status: CardStatusResult["status"] = linked ? "open"
+    : v.status === "nobill" ? "open"
+    : v.status === "paid" ? "paid"
+    : v.status === "overdue" ? "pastdue" : "confirmed";
+  const owing = v.owingNow;
   return {
-    statementDate: s.statementDate,
-    paymentDueDate: s.paymentDueDate,
-    statementBalance: s.statementBalance,
-    confirmedAt: s.confirmedAt,
-    paidAmount: s.paidAmount,
-    paidInFull: s.paidInFull,
-    paidAt: s.paidAt,
-    cashback: s.cashback,
+    status,
+    statementBalance: v.leftToPay,
+    statementGross: v.bill?.totalDue ?? 0,
+    statementConfirmed: !!v.bill,
+    statementEstimated: v.bill?.appTotal ?? 0,
+    unbilledSpends: v.spentSinceBill,
+    pastDue: 0,
+    currentBalance: owing,
+    availableCredit: limit != null ? Math.max(0, r2(limit - owing)) : null,
+    utilisation: limit ? Math.max(0, owing) / limit : null,
+    cycleOpenDate: v.bill?.statementDate ?? null,
+    lastStatementDate: v.bill?.statementDate ?? null,
+    paymentDueDate: v.bill?.dueDate ?? null,
+    reconciliation: v.bill && Math.abs(v.bill.difference) >= 1
+      ? { logged: v.bill.appTotal, statement: v.bill.totalDue, delta: v.bill.difference }
+      : null,
+    unpaidStatements: v.bill && v.leftToPay > 0
+      ? [{ statementDate: v.bill.statementDate, dueDate: v.bill.dueDate, outstanding: v.leftToPay, confirmed: true }]
+      : [],
   };
 }
 
-/** Every card for a user with its derived status. One query set. */
-export async function getCardsOverview(userId: string, asOf: Date = new Date()): Promise<CardOverview[]> {
+async function loadCards(userId: string, asOf: Date, from?: Date) {
   const cards = await db.creditCard.findMany({
     where: { userId },
     include: {
       template: { select: { id: true, name: true, isActive: true, statementDay: true, dueDateDay: true, creditLimit: true } },
-      statements: { orderBy: { statementDate: "desc" } },
+      statements: { where: { confirmedAt: { not: null }, statementBalance: { not: null } }, orderBy: { statementDate: "asc" } },
     },
     orderBy: { createdAt: "asc" },
   });
-  if (cards.length === 0) return [];
-
   const since = new Date(asOf);
-  since.setUTCMonth(since.getUTCMonth() - CHARGE_WINDOW_MONTHS);
-  const templateIds = cards.map(c => c.templateId);
-  const charges = await db.adHocItem.findMany({
-    where: { type: "EXPENSE", ccTemplateId: { in: templateIds }, date: { gte: since }, month: { userId } },
-    select: { id: true, ccTemplateId: true, date: true, amount: true, isCredit: true, isCardRepayment: true, name: true },
+  since.setUTCMonth(since.getUTCMonth() - ENTRY_WINDOW_MONTHS);
+  if (from && from < since) since.setTime(from.getTime());
+  const rows = cards.length === 0 ? [] : await db.adHocItem.findMany({
+    where: { type: "EXPENSE", ccTemplateId: { in: cards.map(c => c.templateId) }, date: { gte: since }, month: { userId } },
+    select: { id: true, ccTemplateId: true, date: true, amount: true, isCredit: true, isCardRepayment: true, cardEntryKind: true, name: true },
     orderBy: { date: "desc" },
   });
-  const chargesByTemplate = new Map<string, CardChargeRow[]>();
-  for (const c of charges) {
-    const list = chargesByTemplate.get(c.ccTemplateId!) ?? [];
-    list.push({ id: c.id, date: c.date, amount: c.amount, isCredit: c.isCredit, isCardRepayment: c.isCardRepayment, name: c.name });
-    chargesByTemplate.set(c.ccTemplateId!, list);
+  const entriesByTemplate = new Map<string, CardEntryRow[]>();
+  for (const r of rows) {
+    const list = entriesByTemplate.get(r.ccTemplateId!) ?? [];
+    list.push({ id: r.id, date: r.date, amount: r.amount, kind: entryKindOf(r), name: r.name, isCredit: r.isCredit, isCardRepayment: r.isCardRepayment });
+    entriesByTemplate.set(r.ccTemplateId!, list);
   }
+  return { cards, entriesByTemplate };
+}
 
+const toLedger = (e: CardEntryRow): LedgerEntry => ({ id: e.id, date: e.date, amount: e.amount, kind: e.kind, credit: e.isCredit });
+const toBill = (s: { statementDate: Date; paymentDueDate: Date; statementBalance: number | null; minimumDue: number | null }): Bill =>
+  ({ statementDate: s.statementDate, dueDate: s.paymentDueDate, totalDue: s.statementBalance ?? 0, minimumDue: s.minimumDue });
+
+/** Every card for a user with its passbook view. */
+export async function getCardsOverview(userId: string, asOf: Date = new Date()): Promise<CardOverview[]> {
+  const { cards, entriesByTemplate } = await loadCards(userId, asOf);
+  const byId = new Map(cards.map(c => [c.id, c]));
   return cards.map(c => {
-    const cardCharges = chargesByTemplate.get(c.templateId) ?? [];
-    const statementRows = c.statements.map(toRow);
+    const parent = c.billedWithCardId ? byId.get(c.billedWithCardId) ?? null : null;
+    // A parent card's bill covers its own entries plus every linked card's.
+    const children = cards.filter(k => k.billedWithCardId === c.id);
+    const entries = [c, ...children]
+      .flatMap(k => entriesByTemplate.get(k.templateId) ?? [])
+      .sort((a, b) => b.date.getTime() - a.date.getTime());
+    const opening = c.openingBalance != null ? { date: c.openingDate ?? new Date(0), amount: c.openingBalance } : null;
+    const view = cardView(entries.map(toLedger), parent ? [] : c.statements.map(toBill), asOf, opening);
     const t = c.template;
     return {
       cardId: c.id,
@@ -90,50 +146,37 @@ export async function getCardsOverview(userId: string, asOf: Date = new Date()):
       dueDateDay: t.dueDateDay,
       creditLimit: t.creditLimit,
       isActive: t.isActive,
-      status: cardStatus(
-        { statementDay: t.statementDay, dueDateDay: t.dueDateDay, creditLimit: t.creditLimit },
-        statementRows,
-        cardCharges,
-        asOf,
-      ),
-      cycles: t.statementDay == null
-        ? []
-        : cardLedger(t.statementDay, t.dueDateDay, statementRows, cardCharges, asOf).cycles
-            .filter(cy => cy.tracked || cy.gross > 0)
-            .reverse(),
-      charges: cardCharges,
+      billedWith: parent ? { cardId: parent.id, name: parent.template.name } : null,
+      view,
+      status: toStatus(view, t.creditLimit, !!parent),
+      entries,
     };
   });
 }
 
+export type CardBillBasis = "actual" | "projected";
 export type CardBillLine = { templateId: string; name: string; amount: number; paid: number; cashback: number; unbilled: number; basis: CardBillBasis };
 export type MonthlyCardBills = {
-  /** Σ gross billed this month (before payments/cashback) — the cost view.
-   * Zero for a card whose cycle due this month hasn't closed yet; that
-   * card's running spend is in `unbilled` instead, never here. */
+  /** Card SPENDING swiped in this month (charges, fees, adjustments, net of refunds and cashback). */
   total: number;
-  /** Σ payments (Pay button + card repayment entries) against those statements. */
+  /** Payments made to cards in this month (cash out, not spending). */
   paid: number;
-  /** Σ cashback credited on those statements. */
+  /** Kept for callers; always 0 (cashback is netted into total). */
   cashback: number;
-  /** Σ charges booked into a cycle that hasn't closed yet — not a real bill,
-   * see projectedCardTotal() for folding this into a forward estimate. */
+  /** Kept for callers; always 0. */
   unbilled: number;
   byCard: CardBillLine[];
 };
 
 export const EMPTY_CARD_BILLS: MonthlyCardBills = { total: 0, paid: 0, cashback: 0, unbilled: 0, byCard: [] };
 
+const key = (m: number, y: number) => `${y}-${m}`;
+const monthKey = (d: Date) => { const { month, year } = monthYearOf(d); return key(month, year); };
+
 /**
- * What the credit cards cost per calendar month, for a requested set of
- * months (past, current or future). A card's cost in month M is the
- * statement due in M (see cardBillForMonth): the confirmed bank figure, the
- * closed cycle's charge sum, or (for an unclosed cycle) zero, with the
- * running spend reported separately as `unbilled`. `total` is the GROSS
- * billed figure (a spend/cost view); `paid` / `cashback` are alongside so a
- * caller can also derive what's still owed (total - paid - cashback). For a
- * forward ESTIMATE of a month that hasn't happened yet, run it through
- * projectedCardTotal() first so an accruing cycle isn't shown as a flat 0.
+ * Card spending per calendar month, counted in the month it was swiped.
+ * Months after the current one are projected as each card's average over
+ * the last three full months.
  */
 export async function getCardBillsByMonth(
   userId: string,
@@ -142,216 +185,127 @@ export async function getCardBillsByMonth(
 ): Promise<Map<string, MonthlyCardBills>> {
   const out = new Map<string, MonthlyCardBills>();
   if (months.length === 0) return out;
+  const earliest = months.reduce((min, m) => Math.min(min, Date.UTC(m.year, m.month - 1, 1)), asOf.getTime());
+  const { cards, entriesByTemplate } = await loadCards(userId, asOf, new Date(earliest - 31 * 86_400_000));
+  const now = monthYearOf(asOf);
+  const nowIndex = now.year * 12 + now.month;
+  const lastFull = [1, 2, 3].map(k => { const i = nowIndex - k; return key(((i - 1) % 12) + 1, Math.floor((i - 1) / 12)); });
 
-  const cards = await db.creditCard.findMany({
-    where: { userId },
-    include: {
-      template: { select: { id: true, name: true, isActive: true, statementDay: true, dueDateDay: true, creditLimit: true } },
-      statements: { orderBy: { statementDate: "desc" } },
-    },
+  const perCard = cards.filter(c => c.template.isActive).map(c => {
+    const entries = (entriesByTemplate.get(c.templateId) ?? []).map(toLedger);
+    const spend = spendByMonth(entries, monthKey);
+    const paid = new Map<string, number>();
+    for (const e of entries) if (e.kind === "payment") { const k = monthKey(new Date(e.date)); paid.set(k, r2((paid.get(k) ?? 0) + e.amount)); }
+    const avg = r2(lastFull.reduce((s, k) => s + Math.max(0, spend.get(k) ?? 0), 0) / 3);
+    return { c, spend, paid, avg };
   });
-  if (cards.length === 0) {
-    for (const { month, year } of months) out.set(`${year}-${month}`, { ...EMPTY_CARD_BILLS, byCard: [] });
-    return out;
-  }
 
-  // Charges: back far enough to cover the earliest requested month's cycle,
-  // and never less than the overview's window so both screens apply
-  // repayments over the same history.
-  const earliest = months.reduce((min, m) => {
-    const t = Date.UTC(m.year, m.month - 1, 1);
-    return t < min ? t : min;
-  }, asOf.getTime());
-  const since = new Date(earliest);
-  since.setUTCMonth(since.getUTCMonth() - 4);
-  const windowStart = new Date(asOf);
-  windowStart.setUTCMonth(windowStart.getUTCMonth() - CHARGE_WINDOW_MONTHS);
-  if (windowStart < since) since.setTime(windowStart.getTime());
-
-  const charges = await db.adHocItem.findMany({
-    where: { type: "EXPENSE", ccTemplateId: { in: cards.map(c => c.templateId) }, date: { gte: since }, month: { userId } },
-    select: { ccTemplateId: true, date: true, amount: true, isCredit: true, isCardRepayment: true },
-    orderBy: { date: "desc" },
-  });
-  const chargesByCard = new Map<string, { date: Date; amount: number; isCredit: boolean; isCardRepayment: boolean }[]>();
-  for (const c of charges) {
-    const l = chargesByCard.get(c.ccTemplateId!) ?? [];
-    l.push({ date: c.date, amount: c.amount, isCredit: c.isCredit, isCardRepayment: c.isCardRepayment });
-    chargesByCard.set(c.ccTemplateId!, l);
-  }
-
-  const r2 = (n: number) => Math.round(n * 100) / 100;
   for (const { month, year } of months) {
+    const k = key(month, year);
+    const future = year * 12 + month > nowIndex;
     const byCard: CardBillLine[] = [];
-    let total = 0, paid = 0, cashback = 0, unbilled = 0;
-    for (const card of cards) {
-      if (!card.template.isActive) continue;
-      const bill = cardBillForMonth(
-        { statementDay: card.template.statementDay, dueDateDay: card.template.dueDateDay, creditLimit: card.template.creditLimit },
-        card.statements.map(toRow),
-        chargesByCard.get(card.templateId) ?? [],
-        month, year, asOf,
-      );
-      if (bill.gross <= 0 && bill.unbilled <= 0) continue;
-      byCard.push({ templateId: card.template.id, name: card.template.name, amount: bill.gross, paid: bill.paid, cashback: bill.cashback, unbilled: bill.unbilled, basis: bill.basis });
-      total = r2(total + bill.gross);
-      paid = r2(paid + bill.paid);
-      cashback = r2(cashback + bill.cashback);
-      unbilled = r2(unbilled + bill.unbilled);
+    for (const { c, spend, paid, avg } of perCard) {
+      const amount = future ? avg : (spend.get(k) ?? 0);
+      const p = future ? 0 : (paid.get(k) ?? 0);
+      if (amount === 0 && p === 0) continue;
+      byCard.push({ templateId: c.templateId, name: c.template.name, amount, paid: p, cashback: 0, unbilled: 0, basis: future ? "projected" : "actual" });
     }
-    byCard.sort((a, b) => (b.amount + b.unbilled) - (a.amount + a.unbilled));
-    out.set(`${year}-${month}`, { total, paid, cashback, unbilled, byCard });
+    byCard.sort((a, b) => b.amount - a.amount);
+    out.set(k, {
+      total: r2(byCard.reduce((s, l) => s + l.amount, 0)),
+      paid: r2(byCard.reduce((s, l) => s + l.paid, 0)),
+      cashback: 0, unbilled: 0, byCard,
+    });
   }
   return out;
 }
 
-/**
- * What's still outstanding on a card for a forward ESTIMATE of a month not
- * yet lived through: the bill net of whatever's already been paid or
- * credited back, plus the next cycle's running spend so far. Never use this
- * for a month's real Payables / Pending / recorded expense: an unbilled
- * cycle is not an obligation yet, see MonthlyCardBills.unbilled.
- */
+/** Card spending for a month as projection lines (payments are never spending). */
 export function projectedCardTotal(bills: MonthlyCardBills): { total: number; byCard: { templateId: string; name: string; amount: number }[] } {
-  const r2 = (n: number) => Math.round(n * 100) / 100;
   const byCard = bills.byCard
-    .map(c => ({ templateId: c.templateId, name: c.name, amount: r2(Math.max(0, c.amount - c.paid - c.cashback) + c.unbilled) }))
+    .map(c => ({ templateId: c.templateId, name: c.name, amount: r2(Math.max(0, c.amount)) }))
     .filter(c => c.amount > 0)
     .sort((a, b) => b.amount - a.amount);
   return { total: r2(byCard.reduce((s, c) => s + c.amount, 0)), byCard };
 }
 
-type CardKey = { id: string; userId: string; statementDay: number | null; dueDateDay: number | null };
-
-/** Get or create the CardStatement row for one cycle, by its statement date. */
-async function getOrCreateStatement(client: DbClient, card: CardKey & { statementDay: number }, statementDate: Date) {
-  return client.cardStatement.upsert({
-    where: { cardId_statementDate: { cardId: card.id, statementDate } },
-    create: {
-      cardId: card.id,
-      userId: card.userId,
-      cycleStart: prevStatementDate(card.statementDay, statementDate),
-      statementDate,
-      paymentDueDate: dueDateFor(statementDate, card.statementDay, card.dueDateDay ?? card.statementDay),
-    },
-    update: {},
-  });
-}
+export type CardPayment = { kind: "full" } | { kind: "amount"; amount: number; date?: Date } | { kind: "undo" };
+export const PAY_BUTTON_NOTE = "Recorded with Pay";
 
 /**
- * Get or create the CardStatement row for the cycle that most recently
- * closed (the one "confirm" targets). Null when the card has no statement day.
- */
-export async function getOrCreateLatestStatement(client: DbClient, card: CardKey, asOf: Date = new Date()) {
-  if (card.statementDay == null) return null;
-  return getOrCreateStatement(client, { ...card, statementDay: card.statementDay }, currentCycleOpen(card.statementDay, asOf));
-}
-
-export type CardPayment = { kind: "full" } | { kind: "amount"; amount: number } | { kind: "undo" };
-
-/**
- * Record a card payment made with the Pay button or matched from a Gmail
- * bill-payment email. Money goes to the OLDEST unpaid statement first (a
- * past-due one), then the latest; any extra sits on the latest statement.
- * `full` clears everything owed. `undo` reverses the latest statement's
- * recorded payment. Every change also writes a CashPayment row.
- * Returns whether anything is still owed afterwards.
+ * Record a card bill payment as a payment entry dated today (the same kind
+ * of entry a payment email creates, and the cash outflow for that day).
+ * `full` pays what is left on the latest bill. `undo` removes the most
+ * recent Pay-button payment. A payment matching one already recorded
+ * (Gmail got there first) is not added twice.
  */
 export async function recordCardPayment(userId: string, cardId: string, payment: CardPayment): Promise<{ ok: true; stillOwed: number } | { ok: false; error: string }> {
-  const card = await db.creditCard.findFirst({
-    where: { id: cardId, userId },
-    select: { id: true, userId: true, template: { select: { statementDay: true, dueDateDay: true } } },
-  });
-  if (!card) return { ok: false, error: "Card not found" };
-  const sd = card.template.statementDay;
-  if (sd == null) return { ok: false, error: "Set a statement date on this card first" };
-  const key = { id: card.id, userId: card.userId, statementDay: sd, dueDateDay: card.template.dueDateDay };
-
   const overview = (await getCardsOverview(userId)).find(c => c.cardId === cardId);
-  const unpaid = overview?.status.unpaidStatements ?? [];
-  const latestDate = currentCycleOpen(sd, new Date());
+  if (!overview) return { ok: false, error: "Card not found" };
+  const target = overview.billedWith ? (await getCardsOverview(userId)).find(c => c.cardId === overview.billedWith!.cardId)! : overview;
 
-  await db.$transaction(async (tx) => {
-    const now = new Date();
-    const pay = async (statementDate: Date, amount: number, clears: boolean) => {
-      const row = await getOrCreateStatement(tx, key, statementDate);
-      const newPaid = Math.round((row.paidAmount + amount) * 100) / 100;
-      await tx.cardStatement.update({ where: { id: row.id }, data: { paidAmount: newPaid, paidInFull: clears, paidAt: now } });
-      await recordCardCashDelta(tx, userId, row.id, row.paidAmount, newPaid, now);
-    };
-
-    if (payment.kind === "undo") {
-      const row = await getOrCreateStatement(tx, key, latestDate);
-      if (row.paidAmount === 0) return;
-      await tx.cardStatement.update({ where: { id: row.id }, data: { paidAmount: 0, paidInFull: false, paidAt: null } });
-      await recordCardCashDelta(tx, userId, row.id, row.paidAmount, 0, now);
-      return;
+  if (payment.kind === "undo") {
+    const last = await db.adHocItem.findFirst({
+      where: { ccTemplateId: target.templateId, isCardRepayment: true, notes: PAY_BUTTON_NOTE, month: { userId } },
+      orderBy: { createdAt: "desc" },
+    });
+    if (last) await db.adHocItem.delete({ where: { id: last.id } });
+  } else {
+    const amount = r2(payment.kind === "full" ? target.view.leftToPay : payment.amount);
+    if (amount <= 0) return { ok: false, error: "Nothing left to pay on this bill" };
+    // Dated the day it was paid: today for the Pay button, the email's date
+    // for a payment matched in Sync.
+    const paidOn = payment.kind === "amount" && payment.date ? payment.date : new Date();
+    const today = new Date(`${paidOn.toISOString().slice(0, 10)}T00:00:00Z`);
+    const existing = target.entries.filter(e => e.kind === "payment");
+    if (!findDuplicatePayment(existing, { date: today, amount })) {
+      const { month, year } = monthYearOf(today);
+      const monthRow = await db.month.findFirst({ where: { userId, month, year }, select: { id: true } });
+      if (!monthRow) return { ok: false, error: `Open ${month}/${year} in the app first` };
+      await db.adHocItem.create({ data: {
+        monthId: monthRow.id, name: `${target.name} bill payment`, amount, type: "EXPENSE", category: null,
+        ccTemplateId: target.templateId, isCredit: true, isCardRepayment: true, date: today, notes: PAY_BUTTON_NOTE,
+      } });
     }
-
-    if (payment.kind === "full") {
-      for (const s of unpaid) await pay(new Date(s.statementDate), s.outstanding, true);
-      return;
-    }
-
-    let left = payment.amount;
-    for (const s of unpaid) {
-      if (left <= 0) break;
-      const take = Math.min(left, s.outstanding);
-      await pay(new Date(s.statementDate), take, take >= s.outstanding - 1);
-      left -= take;
-    }
-    if (left > 0.005) await pay(latestDate, left, true);
-  });
-
-  const after = (await getCardsOverview(userId)).find(c => c.cardId === cardId);
-  return { ok: true, stillOwed: (after?.status.statementBalance ?? 0) + (after?.status.pastDue ?? 0) };
-}
-
-/**
- * A card's statement day or due day changed: move its CardStatement rows
- * onto the new dates (same calendar month), so confirmed figures and
- * payments stay attached to their cycle instead of being orphaned.
- */
-export async function rekeyCardStatements(client: DbClient, templateId: string) {
-  const card = await client.creditCard.findUnique({
-    where: { templateId },
-    select: { id: true, template: { select: { statementDay: true, dueDateDay: true } }, statements: { orderBy: { statementDate: "asc" } } },
-  });
-  const sd = card?.template.statementDay;
-  if (!card || sd == null) return;
-  const dd = card.template.dueDateDay ?? sd;
-  for (const s of card.statements) {
-    const statementDate = statementDateFor(s.statementDate.getUTCFullYear(), s.statementDate.getUTCMonth(), sd);
-    const cycleStart = prevStatementDate(sd, statementDate);
-    const paymentDueDate = dueDateFor(statementDate, sd, dd);
-    if (statementDate.getTime() === s.statementDate.getTime()
-      && cycleStart.getTime() === s.cycleStart.getTime()
-      && paymentDueDate.getTime() === s.paymentDueDate.getTime()) continue;
-    await client.cardStatement.update({ where: { id: s.id }, data: { statementDate, cycleStart, paymentDueDate } });
   }
+  const after = (await getCardsOverview(userId)).find(c => c.cardId === target.cardId);
+  return { ok: true, stillOwed: after?.view.leftToPay ?? 0 };
 }
 
 /**
- * Store the bank's own bill total from a statement email as the confirmed
- * figure for the cycle that closed just before the email arrived. The
- * bank's number replaces any estimate or earlier manual entry.
+ * Save a bank bill: from a statement email, or typed in when the bank's
+ * email has no amount. The statement date is the one the email states,
+ * else the card's usual statement day before the email, else the day
+ * before the email. Also learns the card's statement and due day.
  */
-export async function confirmStatementFromEmail(
-  card: CardKey,
-  bill: { totalDue: number; dueDate: string | null },
-  emailAt: Date,
+export async function saveBill(
+  card: { id: string; userId: string; templateId: string; statementDay: number | null },
+  bill: { totalDue: number; dueDate: string | null; minimumDue?: number | null; statementDate?: string | null },
+  receivedAt: Date,
+  via: "gmail" | "manual",
 ): Promise<void> {
-  if (card.statementDay == null) return;
-  const stmt = await getOrCreateLatestStatement(db, card, emailAt);
-  if (!stmt) return;
-  await db.cardStatement.update({
-    where: { id: stmt.id },
-    data: {
-      statementBalance: bill.totalDue,
-      confirmedAt: new Date(),
-      confirmedVia: "gmail",
-      ...(bill.dueDate ? { paymentDueDate: new Date(`${bill.dueDate}T00:00:00Z`) } : {}),
-      paidInFull: stmt.paidAmount + stmt.cashback >= bill.totalDue - 1,
-    },
+  const statementDate = bill.statementDate
+    ? new Date(`${bill.statementDate}T00:00:00Z`)
+    : card.statementDay != null
+      ? currentCycleOpen(card.statementDay, receivedAt)
+      : new Date(`${new Date(receivedAt.getTime() - 86_400_000).toISOString().slice(0, 10)}T00:00:00Z`);
+  const dueDate = bill.dueDate
+    ? new Date(`${bill.dueDate}T00:00:00Z`)
+    : new Date(statementDate.getTime() + 18 * 86_400_000);
+  await db.$transaction(async tx => {
+    await tx.cardStatement.upsert({
+      where: { cardId_statementDate: { cardId: card.id, statementDate } },
+      create: {
+        cardId: card.id, userId: card.userId, statementDate, cycleStart: statementDate, paymentDueDate: dueDate,
+        statementBalance: bill.totalDue, minimumDue: bill.minimumDue ?? null, confirmedAt: new Date(), confirmedVia: via,
+      },
+      update: { paymentDueDate: dueDate, statementBalance: bill.totalDue, minimumDue: bill.minimumDue ?? null, confirmedAt: new Date(), confirmedVia: via },
+    });
+    await tx.lineItemTemplate.update({
+      where: { id: card.templateId },
+      data: { statementDay: statementDate.getUTCDate(), dueDateDay: dueDate.getUTCDate() },
+    });
   });
 }
+
+export type { BillLine };

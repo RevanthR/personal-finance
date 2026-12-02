@@ -5,7 +5,7 @@ import { logGeminiCall } from "./gemini-usage";
 import { matchCard, normalizeLast4 } from "./card-match";
 import { reconcileClockTime } from "./clock-time";
 import { isStatementEmail, parseStatementEmail, matchStatementCard } from "./statement-email";
-import { confirmStatementFromEmail } from "@/lib/cards-db";
+import { saveBill } from "@/lib/cards-db";
 import { maybeAutoAdd } from "./auto-add";
 import { getInrRate } from "./fx-rate";
 import { sendPushToUser, closePushForUser, GMAIL_SYNC_PUSH_TAG } from "@/lib/push";
@@ -550,10 +550,11 @@ async function runSync(
         const row = bill ? matchStatementCard(bill, cardRows) : null;
         const card = row ? cardRows.find(c => c.id === row.id) : undefined;
         if (bill && card) {
-          await confirmStatementFromEmail(
-            { id: card.id, userId, statementDay: card.template.statementDay, dueDateDay: card.template.dueDateDay },
+          await saveBill(
+            { id: card.id, userId, templateId: card.templateId, statementDay: card.template.statementDay },
             bill,
             candidate.internalDate ? new Date(Number(candidate.internalDate)) : new Date(),
+            "gmail",
           );
           stats.statements = (stats.statements ?? 0) + 1;
         }

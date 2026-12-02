@@ -4,7 +4,7 @@ import { db } from "@/lib/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { validate } from "@/lib/validation";
 import { monthYearOf } from "@/lib/utils";
-import { prevStatementDate } from "@/lib/cards";
+import { getCardsOverview } from "@/lib/cards-db";
 import { reviewParsedTransaction } from "@/lib/gmail/review";
 
 // Check a card bill: the bank's confirmed total next to what the app has
@@ -22,48 +22,42 @@ async function loadCard(userId: string, cardId: string) {
   });
 }
 
-// GET ?statementDate=YYYY-MM-DD (defaults to the latest confirmed bill)
+// GET ?statementDate=YYYY-MM-DD (defaults to the latest bank bill)
 export async function GET(req: NextRequest, { params }: Ctx) {
   const me = await requireApiUser();
   if (!me.ok) return me.response;
   const { cardId } = await params;
   const card = await loadCard(me.id, cardId);
-  if (!card || card.template.statementDay == null) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  const overview = (await getCardsOverview(me.id)).find(c => c.cardId === cardId);
+  if (!card || !overview) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
   const wanted = req.nextUrl.searchParams.get("statementDate");
-  const stmt = await db.cardStatement.findFirst({
-    where: { cardId, confirmedAt: { not: null }, ...(wanted ? { statementDate: new Date(`${wanted}T00:00:00Z`) } : {}) },
-    orderBy: { statementDate: "desc" },
-  });
-  if (!stmt || stmt.statementBalance == null) return NextResponse.json({ error: "No bank bill for this card yet" }, { status: 404 });
+  const bills = overview.view.bills; // newest first
+  const i = wanted ? bills.findIndex(b => b.statementDate.toISOString().slice(0, 10) === wanted) : 0;
+  const line = bills[i];
+  if (!line) return NextResponse.json({ error: "No bank bill for this card yet" }, { status: 404 });
+  const prev = bills[i + 1] ?? null;
 
-  const end = stmt.statementDate;
-  const start = prevStatementDate(card.template.statementDay, end);
-  const [charges, rejected] = await Promise.all([
-    db.adHocItem.findMany({
-      where: { ccTemplateId: card.templateId, isCardRepayment: false, date: { gte: start, lt: end }, month: { userId: me.id } },
-      select: { id: true, date: true, name: true, amount: true, isCredit: true },
-      orderBy: { date: "asc" },
-    }),
-    card.last4
-      ? db.parsedTransaction.findMany({
-          where: { userId: me.id, status: "REJECTED", last4: card.last4, paymentMethod: "CREDIT_CARD", date: { gte: start, lt: end } },
-          select: { id: true, date: true, merchant: true, bank: true, amount: true },
-          orderBy: { date: "asc" },
-        })
-      : Promise.resolve([]),
-  ]);
-  const logged = Math.round(charges.reduce((s, c) => s + (c.isCredit ? -c.amount : c.amount), 0) * 100) / 100;
-  // The bill also carries what was unpaid from before; the cycle's own
-  // charges should equal the bill minus that carried amount. Statement
-  // totals here are for cards paid in full each month, so compare directly.
+  const end = line.statementDate.getTime();
+  const start = prev ? prev.statementDate.getTime() : end - 31 * 86_400_000;
+  const cycle = overview.entries
+    .filter(e => e.date.getTime() > start && e.date.getTime() <= end)
+    .sort((a, b) => a.date.getTime() - b.date.getTime());
+  const rejected = card.last4
+    ? await db.parsedTransaction.findMany({
+        where: { userId: me.id, status: "REJECTED", last4: card.last4, paymentMethod: "CREDIT_CARD", date: { gt: new Date(start), lte: new Date(end) } },
+        select: { id: true, date: true, merchant: true, bank: true, amount: true },
+        orderBy: { date: "asc" },
+      })
+    : [];
   return NextResponse.json({
-    statementDate: end.toISOString().slice(0, 10),
-    cycleStart: start.toISOString().slice(0, 10),
-    bank: stmt.statementBalance,
-    logged,
-    delta: Math.round((stmt.statementBalance - logged) * 100) / 100,
-    charges,
+    statementDate: line.statementDate.toISOString().slice(0, 10),
+    cycleStart: new Date(start).toISOString().slice(0, 10),
+    previousBill: prev ? prev.totalDue : null,
+    bank: line.totalDue,
+    logged: line.appTotal,
+    delta: line.difference,
+    entries: cycle.map(e => ({ id: e.id, date: e.date, name: e.name, amount: e.amount, kind: e.kind })),
     rejected: rejected.map(r => ({ id: r.id, date: r.date, name: r.merchant ?? r.bank, amount: r.amount })),
   });
 }
@@ -72,7 +66,9 @@ const ActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("move"), itemId: z.string(), toCardId: z.string() }),
   z.object({ action: z.literal("remove"), itemId: z.string() }),
   z.object({ action: z.literal("restore"), parsedId: z.string() }),
-  z.object({ action: z.literal("addCharges"), amount: z.number().positive().max(1_000_000), statementDate: z.string() }),
+  // "Bank is right": one entry that closes the gap (fees/GST/interest when
+  // the bank billed more, a credit adjustment when it billed less).
+  z.object({ action: z.literal("acceptBank"), delta: z.number().finite().refine(n => n !== 0), statementDate: z.string() }),
 ]);
 
 export async function POST(req: NextRequest, { params }: Ctx) {
@@ -86,7 +82,12 @@ export async function POST(req: NextRequest, { params }: Ctx) {
   const body = parsed.data;
 
   if (body.action === "move" || body.action === "remove") {
-    const item = await db.adHocItem.findFirst({ where: { id: body.itemId, ccTemplateId: card.templateId, month: { userId: me.id } }, select: { id: true } });
+    // This card's entries, or a linked card's that count toward this bill.
+    const linked = await db.creditCard.findMany({ where: { billedWithCardId: card.id, userId: me.id }, select: { templateId: true } });
+    const item = await db.adHocItem.findFirst({
+      where: { id: body.itemId, ccTemplateId: { in: [card.templateId, ...linked.map(l => l.templateId)] }, month: { userId: me.id } },
+      select: { id: true },
+    });
     if (!item) return NextResponse.json({ error: "Charge not found" }, { status: 404 });
     if (body.action === "remove") {
       await db.adHocItem.delete({ where: { id: item.id } });
@@ -110,18 +111,20 @@ export async function POST(req: NextRequest, { params }: Ctx) {
     return NextResponse.json({ ok: true });
   }
 
-  // addCharges: the bank billed more than the app logged (fees, GST,
-  // interest, an EMI instalment). Recorded as one charge on the day before
-  // the statement, so it lands in that bill.
-  const day = new Date(new Date(`${body.statementDate}T00:00:00Z`).getTime() - 86_400_000);
+  // acceptBank: dated on the bill date, so it lands inside that bill.
+  const day = new Date(`${body.statementDate}T00:00:00Z`);
   const { month, year } = monthYearOf(day);
   const monthRow = await db.month.findFirst({ where: { userId: me.id, month, year }, select: { id: true } });
   if (!monthRow) return NextResponse.json({ error: `Open ${month}/${year} in the app first` }, { status: 400 });
+  const more = body.delta > 0;
   await db.adHocItem.create({
     data: {
-      monthId: monthRow.id, name: "Bank charges (fees, GST, interest)", amount: body.amount, type: "EXPENSE",
-      category: "MISCELLANEOUS", subCategory: "Bank Charges", ccTemplateId: card.templateId, date: day,
-      notes: "Added to match the bank statement",
+      monthId: monthRow.id,
+      name: more ? "Bank charges (fees, GST, interest)" : "Bank bill adjustment",
+      amount: Math.round(Math.abs(body.delta) * 100) / 100, type: "EXPENSE",
+      category: "MISCELLANEOUS", subCategory: more ? "Bank Charges" : null,
+      ccTemplateId: card.templateId, isCredit: !more, cardEntryKind: more ? "fee" : "adjustment", date: day,
+      notes: "Added to match the bank bill",
     },
   });
   return NextResponse.json({ ok: true });

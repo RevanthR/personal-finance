@@ -92,9 +92,8 @@ export default async function MonthsPage() {
     foreclosureByMonthKey.set(key, (foreclosureByMonthKey.get(key) ?? 0) + f.foreCloseAmount);
   }
 
-  // Credit-card bill per calendar month — one rule (cardBillForMonth) for
-  // every month whether it's populated, historical or a future projection:
-  // confirmed bank figure, closed-cycle charge sum, or a projection.
+  // Card spending per calendar month, counted in the month it was swiped
+  // (getCardBillsByMonth); future months use each card's recent average.
   const ccMonthKeys = new Map<string, { month: number; year: number }>();
   for (const { month, year } of fyMonths) ccMonthKeys.set(`${year}-${month}`, { month, year });
   for (const m of allMonths) ccMonthKeys.set(`${m.year}-${m.month}`, { month: m.month, year: m.year });
@@ -165,8 +164,8 @@ export default async function MonthsPage() {
     const proj = projectMonth({
       month, year,
       templates: allTemplates,
-      // Forward estimate: fold an unclosed cycle's running spend in (see
-      // projectedCardTotal) so the projection doesn't sit at 0 all month.
+      // Card spending for a future month: each card's recent monthly
+      // average (getCardBillsByMonth), as projection lines.
       ccBills: projectedCardTotal(ccFor(month, year)),
       receivables: pendingReceivables,
       existingAdHoc: nonPopMonth?.adHocItems ?? [],

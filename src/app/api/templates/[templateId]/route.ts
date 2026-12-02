@@ -1,7 +1,6 @@
 import { db } from "@/lib/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { getCurrentMonthYear } from "@/lib/utils";
-import { rekeyCardStatements } from "@/lib/cards-db";
 import { NextRequest, NextResponse } from "next/server";
 import { Category } from "@/generated/prisma/client";
 import { revalidateTag } from "next/cache";
@@ -132,10 +131,6 @@ export async function PATCH(
     }
   }
 
-  // A card's billing days moved: keep its statements attached to their cycles.
-  if (updatedTemplate?.category === "CREDIT_CARD" && (body.statementDay !== undefined || body.dueDateDay !== undefined)) {
-    await rekeyCardStatements(db, templateId);
-  }
 
   revalidateTag(templateCacheTag, {});
 

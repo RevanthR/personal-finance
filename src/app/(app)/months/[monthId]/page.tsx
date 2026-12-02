@@ -2,7 +2,6 @@ import { getSession } from "@/lib/get-session";
 import { db } from "@/lib/db";
 import { redirect, notFound } from "next/navigation";
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
-import { getCardBillsByMonth } from "@/lib/cards-db";
 import { getCashBalance } from "@/lib/cash-balance";
 import { getCurrentMonthYear, nextMonthYear } from "@/lib/utils";
 
@@ -93,8 +92,6 @@ export default async function MonthDetailPage({
 
   const { month: todayMonth, year: todayYear } = getCurrentMonthYear();
 
-  const ccByMonth = await getCardBillsByMonth(session.user.id, [{ month: currentMonth.month, year: currentMonth.year }]);
-  const ccMonth = ccByMonth.get(`${currentMonth.year}-${currentMonth.month}`) ?? { total: 0, paid: 0, cashback: 0, unbilled: 0, byCard: [] };
 
   const isRealCurrentMonth = currentMonth.month === todayMonth && currentMonth.year === todayYear;
   const cashAsOf = isRealCurrentMonth
@@ -106,7 +103,6 @@ export default async function MonthDetailPage({
     <DashboardClient
       currentMonth={JSON.parse(JSON.stringify(currentMonth))}
       cards={null}
-      ccMonth={JSON.parse(JSON.stringify(ccMonth))}
       cashBalance={JSON.parse(JSON.stringify(cashBalance))}
       recentMonths={JSON.parse(JSON.stringify(recentMonths))}
       ccTemplates={JSON.parse(JSON.stringify(ccTemplates))}

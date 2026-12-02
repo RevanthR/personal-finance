@@ -43,7 +43,7 @@ export async function POST(
   }
 
   // A card repayment (money sent to the card from a bank) pays the card's
-  // statement: the card ledger (cardLedger in src/lib/cards.ts) applies it
+  // statement: the card passbook (src/lib/card-ledger.ts) applies it
   // to the bill that was due when it was paid, and the cash balance counts
   // it as cash out. It must say which card it pays, and it isn't spending
   // in any category, so any category the client sent is ignored.

@@ -99,10 +99,9 @@ type SettledCarryOverEntry = {
 
 interface DashboardClientProps {
   currentMonth: MonthWithDetails | null;
-  /** cardStatus() overview for every card, on the real current month only. Null on a past/projected month. */
+  /** Card passbook overview (getCardsOverview) for every card, on the real current month only. Null on a past/projected month. */
   cards: CardOverview[] | null;
   /** Read-only credit-card cost for the viewed month (statements that cut that month), for a past month. Null on the current or a projected month. */
-  ccMonth: { total: number; paid: number; cashback: number; byCard: { templateId: string; name: string; amount: number; paid: number; cashback: number }[] } | null;
   /** Real-time cash balance for the viewed month (as of now, or the month's end). Null on a projected month. See src/lib/cash-balance.ts. */
   cashBalance: {
     balance: number; anchorBalance: number; anchorAsOf: string;
@@ -218,7 +217,7 @@ function net(e: EntryWithTemplate)                                              
 function effectivePaid(e: EntryWithTemplate)                                    { return _effectivePaid(e); }
 function isBillPending(e: EntryWithTemplate, isCurrent: boolean, day: number)   { return _isBillPending(e, isCurrent, day); }
 
-export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, cashBalance, recentMonths: initialRecentMonths, ccTemplates, customCategories, subCategorySuggestions, incomeTemplates, todayMonth, todayYear, targetMonth, targetYear, prevUrl, nextUrl, projectedIncome, projectedIncomeSources, projectedEntries, gmailStatus = "ok", carriedOverEntries: initialCarriedOver = [], settledCarryOverEntries = [], cardBillByMonth = {} }: DashboardClientProps) {
+export function DashboardClient({ currentMonth: initialMonth, cards, cashBalance, recentMonths: initialRecentMonths, ccTemplates, customCategories, subCategorySuggestions, incomeTemplates, todayMonth, todayYear, targetMonth, targetYear, prevUrl, nextUrl, projectedIncome, projectedIncomeSources, projectedEntries, gmailStatus = "ok", carriedOverEntries: initialCarriedOver = [], settledCarryOverEntries = [], cardBillByMonth = {} }: DashboardClientProps) {
   const { hidden } = usePrivacy();
   const fmt = (v: number) => hidden ? "••••" : formatCurrency(v);
   const viewMonth = targetMonth ?? todayMonth;
@@ -318,7 +317,7 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
 
   // Credit cards never live in the recurring-entry views or computeMetrics.
   // The current month renders them from `cards` (interactive cardStatus);
-  // a past month from `ccMonth` (read-only cycle-expense snapshot); a
+  // a past month shows only its swiped card spending; a
   // projected month from projectedEntries. `entries` below is always non-CC.
   const entries = useMemo(
     () => allEntries.filter(e => e.template.category !== "CREDIT_CARD"),
@@ -346,7 +345,7 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
   // Single per-card view of what the cards cost this month, for every tile
   // and drilldown. Current month: live cardStatus (owed = statement balance
   // still due + past due; unbilled = this cycle's spend so far). Past month:
-  // the per-month bill snapshot (ccMonth), owed net of paid + cashback.
+  // nothing owed (card spending counts by swipe date instead).
   // Projected month: null (that path uses projectedEntries instead).
   const cardBillsView = useMemo(() => {
     if (cards && liveCardTotals) {
@@ -363,16 +362,11 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
         .sort((a, b) => b.owed - a.owed);
       return { lines, owed: liveCardTotals.owed, totalOwed: liveCardTotals.totalOwed, unbilled: liveCardTotals.unbilled, pendingCards: liveCardTotals.pendingCards };
     }
-    if (ccMonth) {
-      const lines = ccMonth.byCard
-        .map(c => ({ templateId: c.templateId, name: c.name, owed: Math.max(0, Math.round(c.amount - c.paid - c.cashback)), pastDue: 0, unbilled: 0 }))
-        .filter(c => c.owed > 0)
-        .sort((a, b) => b.owed - a.owed);
-      const owed = Math.max(0, Math.round(ccMonth.total - ccMonth.paid - ccMonth.cashback));
-      return { lines, owed, totalOwed: owed, unbilled: 0, pendingCards: lines.length };
-    }
+    // A past month has no card bills "owed": what was owed then was the
+    // bank's bill, settled (or not) on the live cards above. Its card
+    // spending is counted by swipe date in cardSpendThisMonth instead.
     return null;
-  }, [cards, liveCardTotals, ccMonth]);
+  }, [cards, liveCardTotals]);
 
   // Cross-month pool for the Daily Spends "Custom" date filter — recentMonths
   // (last 6 real months, always fetched for the dashboard's own trend/carry
@@ -413,7 +407,7 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
   // Committed/paid/pending for this month's recurring bills. A bill settled
   // via a credit card is left out: it's no longer owed as a recurring bill,
   // it's now spend on that card (a bill_via_card charge, see
-  // bill-via-card.ts) and shows up through ccMonth instead. Without this
+  // bill-via-card.ts) and shows up in card spending instead. Without this
   // the amount would be counted twice in monthBills.
   const recurringEntries = useMemo(() => entries.filter(e => !e.paidViaCardTemplateId), [entries]);
   const metrics = useMemo(() => computeMetrics(recurringEntries), [recurringEntries]);
@@ -446,21 +440,21 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
   const pendingCount      = metrics.pendingCount + (cardBillsView?.pendingCards ?? 0);
 
   // ── This month's obligations, one consistent basis ─────────────────────
-  // The card side is THIS month's statement (getCardBillsByMonth, due-date
-  // attributed), net of cashback, with its own recorded payment split out
-  // so monthPaid + monthPending === monthBills and the progress bar's three
-  // numbers reconcile. Carried debt / card past due is NOT in monthBills
-  // (not this month's bill) — it's added into the Pending tile below.
-  const cardBilled  = isProjected ? 0 : Math.max(0, Math.round((ccMonth?.total ?? 0) - (ccMonth?.cashback ?? 0)));
-  const cardSettled = isProjected ? 0 : Math.min(cardBilled, Math.round(ccMonth?.paid ?? 0));
+  // Card spending counts in the month it was swiped (src/lib/card-ledger.ts):
+  // it is already spent, so it is "paid" from the budget's point of view.
+  // What is still owed to the bank is a separate obligation, added to the
+  // Pending tile below (cardsLeftToPay), never to monthBills.
+  const cardBilled  = isProjected ? 0 : Math.round(cardSpendTotal);
+  const cardSettled = cardBilled;
   const monthBills   = Math.round(totalCommitted + cardBilled + adHocExpense);
   const monthPaid    = Math.round(totalPaid + cardSettled + adHocExpense);
   const monthPending = Math.max(0, monthBills - monthPaid);
   const monthPct     = monthBills > 0 ? Math.min(100, Math.round((monthPaid / monthBills) * 100)) : 0;
   // Everything still to pay: this month's shortfall + card past due + non-CC
   // bills carried unpaid from earlier months.
-  const cardPastDue  = isProjected ? 0 : (liveCardTotals?.pastDue ?? 0);
-  const totalPending = monthPending + cardPastDue;
+  // Left to pay on the bank's card bills (live cards, current month only).
+  const cardsLeftToPay = isProjected ? 0 : (liveCardTotals?.totalOwed ?? 0);
+  const totalPending = monthPending + cardsLeftToPay;
 
   // Real-time cash: the latest anchor before this instant, plus every dated
   // inflow and outflow since (src/lib/cash-balance.ts). Computed server-side
@@ -1822,12 +1816,11 @@ export function DashboardClient({ currentMonth: initialMonth, cards, ccMonth, ca
               <span className="font-semibold">{fmt(dispRecurringNonCC)}</span>
             </div>
 
-            {/* Card side of Payables is the gross of the statements due this
-                month (closed cycles only), not "owed now" — the owed / past
-                due split lives in the Card bills tile. */}
+            {/* Card spending swiped this month (not the bank bill, which is
+                in the Card bills tile and the Pending total). */}
             {cardBilled > 0 && (
               <div className="flex items-center justify-between text-sm rounded-lg bg-muted/30 px-3 py-2">
-                <span>Card bills (due this month)</span>
+                <span>Spent on cards this month</span>
                 <span className="font-semibold">{fmt(cardBilled)}</span>
               </div>
             )}

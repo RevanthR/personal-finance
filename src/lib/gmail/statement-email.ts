@@ -7,6 +7,9 @@
 export type StatementEmail = {
   totalDue: number;
   dueDate: string | null; // YYYY-MM-DD
+  minimumDue: number | null;
+  /** The bill's closing date when the email states the period, else null. */
+  statementDate: string | null;
   last4: string | null; // 4 digits, or 2 when the bank only shows "XX71"
   bankHint: string | null;
 };
@@ -44,6 +47,12 @@ export function parseStatementEmail(text: string): StatementEmail | null {
   const dueAt = t.search(/due date|due by|payment due/i);
   const dueDate = dueAt >= 0 ? findDate(t.slice(dueAt, dueAt + 160)) : null;
 
+  const min = t.match(/minimum (?:amount )?due[^0-9]{0,40}?([\d,]+(?:\.\d{1,2})?)/i);
+  const minimumDue = min ? parseFloat(min[1].replace(/,/g, "")) : null;
+  // "for the period 16-Oct-26 to 15-Nov-26", "period October 3 2026 to November 2, 2026"
+  const period = t.match(/period[^.]{0,60}? to ([A-Za-z0-9 ,-]{6,24})/i);
+  const statementDate = period ? findDate(period[1]) : null;
+
   const four = t.match(/(?:card(?: number| no\.?)?|ending(?: in)?)\s*(?:[X*]{2,4}[\s-]?){0,3}[X*]*(\d{4})\b/i);
   const two = four ? null : t.match(/ending\s*[X*]{2}(\d{2})\b/i);
   const last4 = four?.[1] ?? two?.[1] ?? null;
@@ -54,7 +63,7 @@ export function parseStatementEmail(text: string): StatementEmail | null {
     : /icici/i.test(t) ? "ICICI Bank"
     : null;
 
-  return { totalDue, dueDate, last4, bankHint };
+  return { totalDue, dueDate, minimumDue, statementDate, last4, bankHint };
 }
 
 type MatchCard = { id: string; last4: string | null; bank: string | null };

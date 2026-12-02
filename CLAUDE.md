@@ -48,9 +48,9 @@ Type-check with `npx tsc --noEmit`. See `DEFERRED.md` for parked work.
 ## Test coverage
 
 vitest covers the pure functions in `src/lib/finance-utils.ts`, `src/lib/utils.ts` (including the
-India-time date helpers), the cash ledger maths in `src/lib/cash-balance.ts`, and the credit-card
-engine in `src/lib/cards.ts` (`cards.test.ts`: cycle date math, `cardStatus()`, `cardBillForMonth()`,
-repayments and payment allocation). API routes and React components are not covered.
+India-time date helpers), the cash ledger maths in `src/lib/cash-balance.ts`, the card passbook in
+`src/lib/card-ledger.ts`, cycle date math in `src/lib/cards.ts`, and the Gmail parsers (templates,
+statement emails, clock time, hints). API routes and React components are not covered.
 
 ## Architecture
 
@@ -77,7 +77,7 @@ lives in the client component; API routes handle mutations.
 - **`MonthlyEntry`**: instance of an expense template for a specific month (unique on `monthId + templateId`). Credit-card templates do NOT create these (see Credit card logic below); the `statementAmount` / `billedAmount` / `carriedInAmount` / `openingAmount` fields are legacy CC carry-forward, still read for historical months but no longer written.
 - **`AdHocItem`**: one-off income or expense attached to a month. `ccTemplateId` tags it as a charge on that card.
 - **`CreditCard`**: 1:1 with a `LineItemTemplate` of category `CREDIT_CARD`; holds bank/network/last4.
-- **`CardStatement`**: one row per card per closed billing cycle (`cardId + statementDate` unique). Holds the bank-confirmed `statementBalance`, `paidAmount` / `paidInFull` / `paidAt`, `cashback`. The source of truth for what a card owes.
+- **`CardStatement`**: one row per bank bill (`cardId + statementDate` unique): `statementBalance` (total due), `minimumDue`, `paymentDueDate`. `paidAmount` / `cashback` are legacy, no longer used.
 - **`ChitFund`**: 1:1 with a `LineItemTemplate` of category `CHIT_FUND`; tracks accumulated savings and lift state.
 
 ### Category enum
@@ -86,47 +86,33 @@ lives in the client component; API routes handle mutations.
 `BUSINESS`, `INVESTMENTS`, `OTHER_INCOME`. `EXPENSE_CATEGORIES` / `INCOME_CATEGORIES` arrays in
 `src/lib/utils.ts` keep them separated in the UI.
 
-### Credit card logic
-Credit cards run on one pure function, `cardStatus()` in `src/lib/cards.ts`, that every screen reads
-from. Nothing per-card is stored per-render.
-- A CC template creates NO `MonthlyEntry` rows. Charges are plain `AdHocItem` rows tagged with
-  `ccTemplateId` (added manually or via the Gmail pipeline).
-- `statementDay` on the template is the billing-cycle close day; `dueDateDay` the payment due day.
-  All cycle date math is UTC (`Date.UTC()`), to align with stored `AdHocItem.date` values.
-- `cardLedger()` builds every closed cycle (oldest first): gross (bank figure once confirmed, else
-  the charge-sum estimate), recorded payments, card repayments applied, cashback, outstanding.
-  `cardStatus()` and `cardBillForMonth()` both read from it, so every screen agrees. States:
-  `open`, `awaiting`, `confirmed`, `paid`, `pastdue`. "Paid" is computed from what is outstanding,
-  never from the stored `paidInFull` flag (that flag is informational only).
-- Older cycles with no `CardStatement` row are assumed settled outside the app; only rows and the
-  latest closed cycle can be past due.
-- **Bank bill is the truth.** Statement emails (ICICI, Axis, IndusInd, OneCard formats in
-  `src/lib/gmail/statement-email.ts`) are stored as the confirmed `CardStatement` during sync
-  (`confirmStatementFromEmail`, `confirmedVia: "gmail"`). Manual Confirm is the fallback.
-- Repayment rules (cardLedger): a payment on the statement day pays the previous bill; leftover
-  money never reduces a later **bank-confirmed** bill (the bank already netted it) and only becomes
-  open-cycle credit when no confirmed bill has closed since; a bill short by at most min(Rs 100, 1%)
-  after a payment counts as paid.
-- Check bill (`/api/cards/[cardId]/reconcile`, `CheckBillSheet`): app total vs bank bill for the
-  latest confirmed cycle, every charge with Move/Remove, Sync-rejected alerts for that card with Add,
-  and "add the gap as bank charges".
-- Two ways a card bill gets paid, both landing in the same ledger:
-  1. The Pay button or a Gmail "settle": `recordCardPayment()` in `cards-db.ts` writes
-     `CardStatement.paidAmount` (oldest unpaid statement first) plus a `CashPayment` row.
-  2. A card repayment logged as a transaction (`AdHocItem` with `isCardRepayment`): applied by the
-     ledger to the statement current when it was paid, then older unpaid ones, then later ones;
-     cash counts it as a one-off outflow. It is NOT a refund and never reduces a cycle's spend.
-  Recording the same payment both ways double counts it.
-- `src/lib/cards-db.ts`: `getCardsOverview()` (status + cycles for the dashboard and /cards),
-  `getCardBillsByMonth()` (card cost per calendar month), `recordCardPayment()`,
-  `getOrCreateLatestStatement()`, `rekeyCardStatements()` (run when a card's statement or due day
-  changes, so statements stay attached to their cycle).
-- Confirm a statement: `POST /api/cards/[cardId]/confirm`. Record a payment: `POST /api/cards/[cardId]/pay`.
-- A non-card bill paid with a card (`MonthlyEntry.paidViaCardTemplateId`) also creates a card charge
-  (`src/lib/bill-via-card.ts`). Every expense total counts it once, via the card, and skips the entry
-  (`effectiveEntryAmount()` returns 0 for it).
-- The old `cc-effects.ts` blended-`MonthlyEntry` engine is gone. Legacy CC `MonthlyEntry` rows from
-  before the rework still exist and are read for historical-month dashboards, never written.
+### Credit card logic (passbook model, Dec 2026)
+Rules in `src/lib/card-ledger.ts` (pure, tested in `card-ledger.test.ts`); DB side in `src/lib/cards-db.ts`.
+- **Passbook:** every movement on a card is an `AdHocItem` tagged `ccTemplateId`: charge, refund
+  (`isCredit`), payment (`isCardRepayment`), or `cardEntryKind` = fee / cashback / adjustment. A CC
+  template creates no `MonthlyEntry` rows.
+- **Bills come from the bank only** (`CardStatement` with `statementBalance` + `confirmedAt`):
+  statement emails via `saveBill()` during sync (`statement-email.ts`), or typed in with
+  `POST /api/cards/[cardId]/bill` when the email has no amount. No estimates, no Confirm step. The
+  card's statement/due day is learned from the latest bill.
+- **Owing now** = latest bill + every entry dated after it. Each bill re-anchors the card, so logging
+  mistakes never carry past one month. An entry dated on the bill date is inside that bill (covers
+  paying on the statement day). **Left to pay** = bill - payments after the bill date; a shortfall of
+  at most min(Rs 100, 1%) after a payment counts as paid.
+- **One payment path:** Pay button (`recordCardPayment`) and Gmail payment imports both create a
+  payment entry; `findDuplicatePayment` (same card, amount within Rs 1, 3 days) stops doubles. Cash
+  balance counts payment entries as cash out on that day. `CashPayment` is for recurring bills only.
+- **Check bill** (`/api/cards/[cardId]/reconcile`, `CheckBillSheet`): bank bill vs app (previous bill +
+  this month's entries), with Move/Remove per entry, Sync-rejected alerts to Add, and "Bank is right"
+  (one fee/adjustment entry closes the gap).
+- **Linked cards:** `CreditCard.billedWithCardId` puts a card's entries on another card's bill.
+  `openingBalance` is used only until a card's first bill.
+- **Spending vs paying:** card spending counts in the month it was swiped (`getCardBillsByMonth`,
+  future months = each card's last-3-month average); payments are never spending. Dashboard "Pending"
+  adds what is left on card bills.
+- A non-card bill paid with a card (`MonthlyEntry.paidViaCardTemplateId`) creates a card charge
+  (`src/lib/bill-via-card.ts`); `effectiveEntryAmount()` returns 0 for the entry so it counts once.
+- `src/lib/cards.ts` now holds only cycle date helpers.
 
 ### Year projections (`/months`)
 `src/app/(app)/months/page.tsx` builds the 12-month FY view. Unpopulated months are projected:

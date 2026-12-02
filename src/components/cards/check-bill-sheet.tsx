@@ -8,20 +8,23 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
 
-type Row = { id: string; date: string; name: string; amount: number; isCredit?: boolean };
+type Kind = "charge" | "refund" | "payment" | "fee" | "cashback" | "adjustment";
+type Row = { id: string; date: string; name: string; amount: number; kind?: Kind };
 type Check = {
-  statementDate: string; cycleStart: string;
+  statementDate: string; cycleStart: string; previousBill: number | null;
   bank: number; logged: number; delta: number;
-  charges: Row[]; rejected: Row[];
+  entries: Row[]; rejected: Row[];
 };
+const minus = (k?: Kind) => k === "refund" || k === "payment" || k === "cashback" || k === "adjustment";
+const KIND: Partial<Record<Kind, string>> = { refund: "refund", payment: "payment", fee: "bank charges", cashback: "cashback", adjustment: "adjustment" };
 type OtherCard = { cardId: string; name: string };
 
 const day = (iso: string) => new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
 
-// The bank's bill next to what the app logged for the same cycle, with
-// every charge listed, so the user can decide which side is wrong:
-// remove or move a charge, add back an alert rejected in Sync, or record
-// the gap as bank charges.
+// The bank's bill next to what the app expected (previous bill plus this
+// month's entries), with every entry listed, so the user can decide which
+// side is wrong: remove or move an entry, add back an alert rejected in
+// Sync, or accept the bank's figure (one entry closes the gap).
 export function CheckBillSheet({ open, onOpenChange, cardId, cardName, otherCards, fmt }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
@@ -78,7 +81,12 @@ export function CheckBillSheet({ open, onOpenChange, cardId, cardName, otherCard
         {!d && !error && <div className="py-8 flex justify-center"><Loader2 className="w-5 h-5 animate-spin text-muted-foreground" /></div>}
         {d && (
           <div className="space-y-4">
-            <p className="text-xs text-muted-foreground">Bill for {day(d.cycleStart)} to {day(d.statementDate)}</p>
+            <p className="text-xs text-muted-foreground">
+              Bill of {day(d.statementDate)}.{" "}
+              {d.previousBill != null
+                ? <>App: previous bill {fmt(Math.round(d.previousBill))} plus this month&apos;s entries below.</>
+                : <>First bill the app knows: compared with spending since {day(d.cycleStart)}.</>}
+            </p>
             <div className="grid grid-cols-3 gap-2 text-center">
               <div className="rounded-lg bg-muted/50 p-2">
                 <p className="text-[11px] text-muted-foreground">In the app</p>
@@ -98,8 +106,8 @@ export function CheckBillSheet({ open, onOpenChange, cardId, cardName, otherCard
             {!matched && (
               <p className="text-xs text-muted-foreground">
                 {d.delta > 0
-                  ? "The bank billed more than the app has. Add back a missing charge below, or record the gap as bank charges (fees, GST, interest, EMI)."
-                  : "The app has more than the bank billed. Look for a charge that belongs to another card, a duplicate, or one the bank put on next month's bill."}
+                  ? "The bank billed more than the app has. Add back a missing charge below, or accept the bank's figure (usually fees, GST, interest or an EMI)."
+                  : "The app has more than the bank billed. Look for an entry on the wrong card, a duplicate, or one the bank put on next month's bill."}
               </p>
             )}
 
@@ -122,15 +130,15 @@ export function CheckBillSheet({ open, onOpenChange, cardId, cardName, otherCard
             )}
 
             <div className="space-y-1.5">
-              <p className="fin-label">Charges in the app ({d.charges.length})</p>
-              {d.charges.map(c => (
+              <p className="fin-label">Entries this month ({d.entries.length})</p>
+              {d.entries.map(c => (
                 <div key={c.id} className="rounded-lg border px-2.5 py-2 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-sm truncate">{c.name}</p>
-                      <p className="text-[11px] text-muted-foreground">{day(c.date)}{c.isCredit ? " · refund" : ""}</p>
+                      <p className="text-[11px] text-muted-foreground">{day(c.date)}{c.kind && KIND[c.kind] ? ` · ${KIND[c.kind]}` : ""}</p>
                     </div>
-                    <span className="text-sm tabular-nums shrink-0">{c.isCredit ? "-" : ""}{fmt(Math.round(c.amount))}</span>
+                    <span className={cn("text-sm tabular-nums shrink-0", minus(c.kind) && "text-positive")}>{minus(c.kind) ? "-" : ""}{fmt(Math.round(c.amount))}</span>
                     <div className="flex gap-1 shrink-0">
                       {otherCards.length > 0 && (
                         <Button size="sm" variant="ghost" className="h-7 text-xs px-2" disabled={!!busy} onClick={() => setMovingId(movingId === c.id ? null : c.id)}>Move</Button>
@@ -155,14 +163,14 @@ export function CheckBillSheet({ open, onOpenChange, cardId, cardName, otherCard
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
-              {d.delta >= 1 && (
-                <Button size="sm" variant="outline" disabled={!!busy}
-                  onClick={() => act("charges", { action: "addCharges", amount: Math.round(d.delta * 100) / 100, statementDate: d.statementDate })}>
-                  Add {fmt(Math.round(d.delta))} as bank charges
+              {!matched && (
+                <Button size="sm" disabled={!!busy}
+                  onClick={() => act("accept", { action: "acceptBank", delta: Math.round(d.delta * 100) / 100, statementDate: d.statementDate })}>
+                  {busy === "accept" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Bank is right"}
                 </Button>
               )}
-              <Button size="sm" onClick={() => onOpenChange(false)}>
-                {matched ? "Done" : "Bank bill is right, keep it"}
+              <Button size="sm" variant={matched ? "default" : "outline"} onClick={() => onOpenChange(false)}>
+                {matched ? "Done" : "Close"}
               </Button>
             </div>
           </div>

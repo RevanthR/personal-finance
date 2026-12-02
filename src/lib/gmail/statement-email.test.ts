@@ -17,7 +17,7 @@ const cards = [
 describe("parseStatementEmail", () => {
   it("ICICI", () => {
     const s = parseStatementEmail(icici)!;
-    expect(s).toMatchObject({ totalDue: 49202.95, dueDate: "2026-11-20", last4: "1001" });
+    expect(s).toMatchObject({ totalDue: 49202.95, dueDate: "2026-11-20", last4: "1001", minimumDue: 2470 });
     expect(matchStatementCard(s, cards)?.id).toBe("icici");
   });
   it("Axis (table layout, 2-digit card tail)", () => {
@@ -27,7 +27,7 @@ describe("parseStatementEmail", () => {
   });
   it("IndusInd", () => {
     const s = parseStatementEmail(indus)!;
-    expect(s).toMatchObject({ totalDue: 81229, dueDate: "2026-12-05", last4: "2345" });
+    expect(s).toMatchObject({ totalDue: 81229, dueDate: "2026-12-05", last4: "2345", minimumDue: 1846, statementDate: "2026-11-15" });
     expect(matchStatementCard(s, cards)?.id).toBe("indus");
   });
   it("OneCard (no card number, matched by bank)", () => {
@@ -39,6 +39,6 @@ describe("parseStatementEmail", () => {
     expect(isStatementEmail("Your ICICI Bank Credit Card XX5018 has been used for a transaction of INR 364.00")).toBe(false);
   });
   it("never guesses between two cards of one bank", () => {
-    expect(matchStatementCard({ totalDue: 1, dueDate: null, last4: null, bankHint: "ICICI Bank" }, cards)).toBeNull();
+    expect(matchStatementCard({ totalDue: 1, dueDate: null, minimumDue: null, statementDate: null, last4: null, bankHint: "ICICI Bank" }, cards)).toBeNull();
   });
 });

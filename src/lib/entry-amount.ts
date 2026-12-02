@@ -31,6 +31,6 @@ export function computeTemplateEntryAmount(
   }
   // Credit cards no longer create MonthlyEntry rows — they run entirely off
   // CardStatement + logged AdHocItem charges (see src/lib/cards.ts,
-  // cardStatus()). Callers skip CREDIT_CARD templates before reaching here.
+  // the card passbook). Callers skip CREDIT_CARD templates before reaching here.
   return { amount: baseAmount };
 }

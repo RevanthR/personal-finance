@@ -351,6 +351,12 @@ model CreditCard {
   bank       String?
   network    String? // "Visa" | "Mastercard" | "Rupay" | "Amex"
   last4      String? // last 4 digits, used to auto-match Gmail-imported transactions
+  // Billed together with another card (one statement, e.g. a UPI RuPay card
+  // on the same account): its entries count toward that card's bill.
+  billedWithCardId String?
+  // What was owed when tracking began; used until the first bank bill.
+  openingBalance   Float?
+  openingDate      DateTime?
   createdAt  DateTime         @default(now())
   statements CardStatement[]
 }
@@ -374,6 +380,7 @@ model CardStatement {
   // charges; set (and thereafter never recomputed) once the user or a
   // parsed statement email confirms the real amount.
   statementBalance Float?
+  minimumDue       Float?
   confirmedAt      DateTime?
   confirmedVia     String? // "manual" | "gmail"
   paidAmount       Float      @default(0)
@@ -467,6 +474,9 @@ model AdHocItem {
   // totals and the Daily Spend breakdown instead of just netting to zero
   // there. Always false unless isCredit is also true.
   isCardRepayment   Boolean           @default(false)
+  // Card passbook entry type when it is not a plain charge, refund or
+  // payment: "fee" | "cashback" | "adjustment" (src/lib/card-ledger.ts).
+  cardEntryKind    String?
   date              DateTime
   notes             String?
   createdAt         DateTime          @default(now())

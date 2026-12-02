@@ -126,7 +126,7 @@ export function projectMonth(opts: {
       dueDateDay: t.dueDateDay,
     }));
 
-  // Credit cards from the shared per-month bill formula (cardBillForMonth).
+  // Card spending for the month (getCardBillsByMonth: by swipe month, or recent average).
   for (const line of ccBills.byCard) {
     expenseItems.push({
       templateId: line.templateId, name: line.name, amount: line.amount,

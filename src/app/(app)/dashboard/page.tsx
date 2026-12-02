@@ -85,7 +85,7 @@ async function DashboardData({
     const [gmailStatus, allTemplates, ccBills, futureMonthRecord, pendingReceivables, lastPopulatedMonth] = await Promise.all([
       gmailStatusP,
       getActiveTemplates(userId),
-      // CC bill for the projected month, one rule (cardBillForMonth): the
+      // Card spending for the projected month (getCardBillsByMonth): the
       // statement due that month, confirmed / closed-cycle sum / projection.
       getCardBillsByMonth(userId, [{ month: targetMonth, year: targetYear }]),
       db.month.findUnique({
@@ -118,7 +118,6 @@ async function DashboardData({
       <DashboardClient
         currentMonth={null}
         cards={null}
-        ccMonth={null}
         cashBalance={null}
         recentMonths={[]}
         ccTemplates={[]}
@@ -288,7 +287,6 @@ async function DashboardData({
     cashBalanceP,
     gmailStatusP,
   ]);
-  const ccMonth = ccByMonth.get(`${targetYear}-${targetMonth}`) ?? EMPTY_CARD_BILLS;
   const cardBillByMonth: Record<string, number> = Object.fromEntries(
     recentMonths.map(m => [`${m.year}-${m.month}`, ccByMonth.get(`${m.year}-${m.month}`)?.total ?? 0]),
   );
@@ -298,7 +296,6 @@ async function DashboardData({
     <DashboardClient
       currentMonth={resolvedMonth ? JSON.parse(JSON.stringify(resolvedMonth)) : null}
       cards={isRealCurrentMonth ? JSON.parse(JSON.stringify(cards)) : null}
-      ccMonth={JSON.parse(JSON.stringify(ccMonth))}
       cashBalance={JSON.parse(JSON.stringify(cashBalance))}
       recentMonths={JSON.parse(JSON.stringify(recentMonths))}
       ccTemplates={JSON.parse(JSON.stringify(ccTemplates))}

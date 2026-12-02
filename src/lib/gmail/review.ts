@@ -3,6 +3,7 @@ import { monthYearOf } from "@/lib/utils";
 import type { z } from "zod";
 import type { ParsedTransactionPatchSchema } from "@/lib/validation";
 import { recordCardPayment } from "@/lib/cards-db";
+import { findDuplicatePayment } from "@/lib/card-ledger";
 import { recordEntryCashDelta } from "@/lib/cash-payment";
 import { syncBillViaCardCharge } from "@/lib/bill-via-card";
 import { resolveCustomCategory } from "@/lib/custom-category";
@@ -52,7 +53,7 @@ export async function reviewParsedTransaction(
     // paid (the same target as the manual /cards Pay button), not a
     // MonthlyEntry, cards don't have those any more (src/lib/cards.ts).
     if (body.cardId) {
-      const result = await recordCardPayment(userId, body.cardId, { kind: "amount", amount: settleAmount });
+      const result = await recordCardPayment(userId, body.cardId, { kind: "amount", amount: settleAmount, date: existing.date });
       if (!result.ok) return { status: 400, json: { error: result.error } };
       await db.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
 
@@ -163,8 +164,24 @@ export async function reviewParsedTransaction(
       // netting it to zero there.
       const isCardRepayment = existing.paymentMethod !== "CREDIT_CARD";
 
-      // Either way it's a real row (isCredit: true). The card ledger
-      // (cardLedger, src/lib/cards.ts) nets a refund out of the cycle it
+      // A bill payment already recorded with the Pay button (same card,
+      // about the same amount, within 3 days) is the same payment: mark this
+      // import done without adding it twice.
+      if (isCardRepayment) {
+        const linked = await db.creditCard.findFirst({ where: { templateId: ccTemplateId!, userId }, select: { id: true } });
+        const payments = await db.adHocItem.findMany({
+          where: { ccTemplateId: ccTemplateId!, isCardRepayment: true, month: { userId } },
+          select: { date: true, amount: true },
+        });
+        if (linked && findDuplicatePayment(payments, { date: finalDate, amount: finalAmount })) {
+          await db.parsedTransaction.update({ where: { id }, data: { status: "APPROVED" } });
+          await later(() => notifyReviewProgress(userId));
+          return { status: 200, json: { item: null, updatedEntry: null, duplicateOf: "payment" } };
+        }
+      }
+
+      // Either way it's a real row (isCredit: true). The card passbook
+      // (src/lib/card-ledger.ts) nets a refund out of the cycle it
       // lands in, and applies a repayment to the statement it pays.
       const customCat = !isCardRepayment && body.customCategory ? await resolveCustomCategory(userId, body.customCategory) : null;
       const resolvedCategory = isCardRepayment

@@ -29,7 +29,7 @@ export interface EntryBase {
 }
 
 // Credit cards no longer flow through computeMetrics at all — every caller
-// pre-filters them out and reads card figures from cardStatus() /
+// pre-filters them out and reads card figures from getCardsOverview() /
 // getCardBillsByMonth instead. These are the recurring non-CC bill totals only.
 export interface ProgressMetrics {
   totalCommitted: number;
@@ -254,7 +254,7 @@ export function effectiveEntryAmount(
 /**
  * Committed / paid / pending totals for a month's recurring bills.
  * Credit cards never reach here — every caller filters them out and reads
- * card figures from cardStatus() / getCardBillsByMonth instead.
+ * card figures from getCardsOverview() / getCardBillsByMonth instead.
  */
 export function computeMetrics(entries: EntryBase[]): ProgressMetrics {
   let totalCommitted = 0;

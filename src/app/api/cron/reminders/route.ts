@@ -64,9 +64,8 @@ export async function GET(req: NextRequest) {
     if (inWindow(d)) items.push({ userId: e.month.userId, name: e.template.name, daysUntil: d });
   }
 
-  // Credit-card bills: every unpaid statement from the shared card ledger,
-  // confirmed or still estimated from charges (an unconfirmed bill is still
-  // a bill), net of anything already paid.
+  // Credit-card bills: the bank's latest bill for each card while anything
+  // is left to pay on it (src/lib/card-ledger.ts).
   const cardUsers = await db.creditCard.findMany({
     where: { template: { isActive: true }, user: { isActive: true } },
     select: { userId: true },
