@@ -95,8 +95,10 @@ export function GuidePanel({ open, onClose }: GuidePanelProps) {
       {/* Backdrop */}
       <div
         className={cn(
-          "fixed inset-0 z-40 bg-black/40 backdrop-blur-sm transition-opacity duration-300",
-          open ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
+          // visibility, not just opacity: on iOS a transparent element with
+          // backdrop-filter still blurs whatever sits under it (the header).
+          "fixed inset-0 z-40 bg-black/40 backdrop-blur-sm transition-[opacity,visibility] duration-300",
+          open ? "opacity-100 visible pointer-events-auto" : "opacity-0 invisible pointer-events-none"
         )}
         onClick={onClose}
       />
@@ -104,8 +106,8 @@ export function GuidePanel({ open, onClose }: GuidePanelProps) {
       {/* Panel */}
       <div
         className={cn(
-          "fixed top-0 right-0 h-dvh w-full max-w-sm z-50 bg-background shadow-2xl flex flex-col transition-transform duration-300 ease-in-out",
-          open ? "translate-x-0" : "translate-x-full"
+          "fixed top-0 right-0 h-dvh w-full max-w-sm z-50 bg-background shadow-2xl flex flex-col transition-[transform,visibility] duration-300 ease-in-out",
+          open ? "translate-x-0 visible" : "translate-x-full invisible"
         )}
       >
         {/* Header — clears Dynamic Island */}

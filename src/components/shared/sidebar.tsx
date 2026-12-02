@@ -159,8 +159,8 @@ export function Sidebar({ isAdmin, importsBadge }: SidebarProps) {
       {/* More sheet: slides up above the bottom bar. */}
       <div
         className={cn(
-          "md:hidden fixed inset-0 z-40 bg-black/40 transition-opacity duration-200",
-          moreOpen ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none",
+          "md:hidden fixed inset-0 z-40 bg-black/40 transition-[opacity,visibility] duration-200",
+          moreOpen ? "opacity-100 visible pointer-events-auto" : "opacity-0 invisible pointer-events-none",
         )}
         onClick={() => setMoreOpen(false)}
       />
@@ -168,8 +168,8 @@ export function Sidebar({ isAdmin, importsBadge }: SidebarProps) {
         role="dialog"
         aria-label="More"
         className={cn(
-          "md:hidden fixed left-0 right-0 z-40 bg-card border-t border-border rounded-t-2xl shadow-2xl transition-transform duration-200 ease-out",
-          moreOpen ? "translate-y-0" : "translate-y-[110%]",
+          "md:hidden fixed left-0 right-0 z-40 bg-card border-t border-border rounded-t-2xl shadow-2xl transition-[transform,visibility] duration-200 ease-out",
+          moreOpen ? "translate-y-0 visible" : "translate-y-[110%] invisible",
         )}
         style={{ bottom: "calc(4rem + env(safe-area-inset-bottom))" }}
       >
